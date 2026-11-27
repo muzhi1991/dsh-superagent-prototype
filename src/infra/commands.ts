@@ -1,5 +1,5 @@
 /** Subprocess wrapper for running gh, lark-cli, and git commands under the deployment's configured accounts. */
-import { forgejoRequest } from '../sources/forgejo-api.ts'
+import { forgejoRequest, forgejoFetch } from '../sources/forgejo-api.ts'
 import { execFile } from 'node:child_process'
 import { basename } from 'node:path'
 import { promisify } from 'node:util'
@@ -91,6 +91,11 @@ export class Commands {
     if (typeof schema === 'string') return this.run(this.deployment.github.cli, ['api', this.path(schema), ...rest])
     const [path = '', ...flags] = rest
     return schema.parse(await this.gh(['api', this.path(path), ...flags]))
+  }
+  /** Reads Forgejo text logs with the same repository boundary and cancellation as JSON requests. */
+  async forgejoText(path: string): Promise<string> {
+    this.path(path)
+    return await forgejoFetch(this.deployment.forgejo!.credentialsFile, `repos/${this.repository}/${path}`, 'GET', undefined, this.signal, 'text') as string
   }
   /** Fetches all pages of a GitHub API list within the configured repository, skipping items that fail schema validation. */
   async pages<T>(item: z.ZodType<T>, path: string, tally?: Tally): Promise<T[]> {

@@ -8,8 +8,11 @@ import { claimPull, observePull, pullEndNotices, type Pull } from '../src/source
 import type { SourceContext } from '../src/sources/host.ts'
 import type { Ticket } from '../src/core/index.ts'
 import { pullChecks } from '../src/sources/github-read.ts'
+import { resolveForgejo, ForgejoConfig } from '../src/sources/forgejo-api.ts'
+import { verifyTeaLogins } from '../src/infra/environment.ts'
+import type { Machine } from '../src/deployment.ts'
 import { Commands } from '../src/infra/commands.ts'
-import { asForgejo } from '../src/sources/forgejo.ts'
+import { forgejoKind, asForgejo } from '../src/sources/forgejo.ts'
 import { issueTrigger } from '../src/sources/github-trigger.ts'
 import type { Deployment } from '../src/deployment.ts'
 
@@ -87,5 +90,41 @@ describe('Forgejo PR lifecycle', () => {
     expect(notices).toHaveLength(1)
     expect(notices[0]?.text).toContain('https://forge.example:60443/a/b/pulls/7')
     expect(notices[0]?.channel.source).toBe('wecom')
+  })
+})
+
+
+describe('Forgejo execution identity', () => {
+  const forge = { url: 'https://forge.example', login: 'agent', teaLogin: 'project-bot', commitEmail: 'agent@example.com', credentialsFile: '/private/agent.json' }
+  it('distinguishes a tea alias from the account and refuses another default, user or host', () => {
+    const row = { name: 'project-bot', user: 'agent', url: forge.url, default: 'true' }
+    expect(() => verifyTeaLogins([row], forge)).not.toThrow()
+    for (const bad of [{ ...row, user: 'admin' }, { ...row, url: 'https://other.example' }, { ...row, name: 'admin' }, { ...row, default: 'false' }]) {
+      expect(() => verifyTeaLogins([bad], forge)).toThrow()
+    }
+    expect(() => verifyTeaLogins([{ ...row, default: false }, { ...row, name: 'admin', default: true }], forge)).toThrow()
+  })
+  it('exports real identity and ticket-origin fields; IM-origin tasks have no invented issue', () => {
+    const config = ForgejoConfig.parse({}), deployment = { repository: 'team/project', forgejo: forge } as Deployment
+    const values = forgejoKind.environment!.values
+    expect(values({ deployment, config })).toMatchObject({ DSH_SUPERAGENT_FORGEJO_ACCOUNT: 'agent',
+      DSH_SUPERAGENT_FORGEJO_LOGIN: 'project-bot', DSH_SUPERAGENT_FORGEJO_COMMIT_EMAIL: 'agent@example.com',
+      DSH_SUPERAGENT_FORGEJO_NUMBER: '', DSH_SUPERAGENT_FORGEJO_PR_HEAD: '' })
+    const trigger = { source: 'forgejo', meta: { number: 12, isPr: true } } as unknown as import('../src/core/index.ts').Trigger
+    expect(values({ deployment, config, trigger })).toMatchObject({ DSH_SUPERAGENT_FORGEJO_NUMBER: '12', DSH_SUPERAGENT_FORGEJO_PR_HEAD: 'refs/pull/12/head' })
+    expect(values({ deployment, config, trigger: { ...trigger, source: 'wecom' } })).toMatchObject({ DSH_SUPERAGENT_FORGEJO_NUMBER: '', DSH_SUPERAGENT_FORGEJO_PR_HEAD: '' })
+  })
+  it('uses the authenticated account email or explicit override, never synthesizes an email from the server hostname', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'forge-identity-')), file = join(dir, 'credentials.json')
+    try {
+      await writeFile(file, JSON.stringify({ url: forge.url, login: 'agent', token: 'x'.repeat(40) }), { mode: 0o600 })
+      let email: string | undefined = 'actual@example.com'
+      vi.stubGlobal('fetch', vi.fn(async (url: string) => Response.json(url.endsWith('/user') ? { login: 'agent', email } : { full_name: 'team/project', permissions: { push: true } })))
+      const config = { repository: 'team/project', credentialsFile: file, teaLogin: 'project-bot' }
+      expect((await resolveForgejo({} as Machine, config)).forgejo).toMatchObject({ commitEmail: 'actual@example.com', teaLogin: 'project-bot' })
+      email = undefined
+      await expect(resolveForgejo({} as Machine, config)).rejects.toThrow()
+      expect((await resolveForgejo({} as Machine, { ...config, commitEmail: 'explicit@example.com' })).forgejo?.commitEmail).toBe('explicit@example.com')
+    } finally { await rm(dir, { recursive: true, force: true }) }
   })
 })

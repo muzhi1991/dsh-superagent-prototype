@@ -104,7 +104,7 @@ export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' |
   if (deployment.forgejo) await shim('tea', deployment.forgejo.cli ? run(deployment.forgejo.cli) : fail('Configure an isolated Forgejo tea CLI before using tea.'))
   await shim('lark-cli', feishu ? run(feishu.cli) : fail('lark-cli is unavailable: this installation has no Feishu bot.'))
   for (const name of new Set(blockedCommands.filter(name => !WORKER_COMMANDS.includes(name)))) {
-    await shim(name, fail(`${name} is blocked in this installation; use gh, which acts as ${github.login}.`))
+    await shim(name, fail(`${name} is blocked in this installation; use ${deployment.forgejo ? 'tea' : 'gh'}, which acts as ${github.login}.`))
   }
   for (const name of before) if (!kept.has(name)) await unlink(join(dir, name))
   await own(workerGitConfig(stateDir), [
@@ -138,12 +138,32 @@ export async function runAsWorker(subprocess: SubprocessRuntime, argv: string[],
   throw new CliError(read(handle.collected.stderr).trim() || `${argv.join(' ')} ${ended}`, undefined, exitCode ?? undefined)
 }
 
+/** Check the CLI alias and bare tea default against the API-verified account and origin. Never return login secrets. */
+export function verifyTeaLogins(value: unknown, forge: NonNullable<Deployment['forgejo']>): void {
+  const rows = Array.isArray(value) ? value : []
+  const alias = forge.teaLogin || forge.login
+  const found = rows.find(row => row?.name === alias)
+  const defaults = rows.filter(row => row?.default === true || row?.default === 'true')
+  const sameOrigin = (url: unknown) => { try { return new URL(String(url)).origin === forge.url } catch { return false } }
+  if (!found || found.user !== forge.login || !sameOrigin(found.url) || defaults.length !== 1 || defaults[0]?.name !== alias) {
+    throw new SetupError('environmentFailed', { output: 'The isolated tea login alias/default must match the configured Forgejo bot account and origin' })
+  }
+}
+
 /** Verifies that worker git invocations resolve the deployment's GitHub credential helper. */
 export async function verifyEnvironment(deployment: Pick<Deployment, 'github' | 'stateDir' | 'forgejo'>, subprocess: SubprocessRuntime, signal: AbortSignal): Promise<void> {
   const { github, stateDir } = deployment
   // `-z` separates fields with NUL and never quotes paths.
   const helpers = (await runAsWorker(subprocess, ['git', 'config', '-z', '--show-origin', '--get-all', `credential.${deployment.forgejo?.url ?? 'https://github.com'}.helper`], stateDir, AbortSignal.any([signal, AbortSignal.timeout(60_000)])).catch(() => '')).split('\0')
   if (helpers.join('\0') !== [`file:${workerGitConfig(stateDir)}`, deployment.forgejo ? forgejoCredentialHelper(deployment.forgejo.credentialsFile) : credentialHelper(github.cli), ''].join('\0')) throw new SetupError('gitTooOld')
+  if (deployment.forgejo?.cli) {
+    const logins = await runAsWorker(subprocess, ['tea', 'logins', 'list', '--output', 'json'], stateDir,
+      AbortSignal.any([signal, AbortSignal.timeout(60_000)]))
+    verifyTeaLogins(JSON.parse(logins), deployment.forgejo)
+    const user = JSON.parse(await runAsWorker(subprocess, ['tea', 'api', '--login', deployment.forgejo.teaLogin || deployment.forgejo.login, 'user'],
+      stateDir, AbortSignal.any([signal, AbortSignal.timeout(60_000)]))) as { login?: string }
+    if (user.login !== deployment.forgejo.login) throw new SetupError('environmentFailed', { output: 'The tea token belongs to a different Forgejo account' })
+  }
 }
 
 /**

@@ -5,33 +5,28 @@ import { readFile, stat } from 'node:fs/promises'
 import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
 import { key, type Trigger } from '../core/index.ts'
+import { WecomHistory, WecomMessage, wecomText, readWecom } from './wecom-history.ts'
 import { KV } from '../kv.ts'
 import { sourceContext, type SourceContext } from './host.ts'
 import type { SourceKind } from './kind.ts'
 
 export const WecomConfig = z.object({ credentialsFile: z.string().refine(s => !s || s.startsWith('/')).default(''), directMessages: z.boolean().default(true), chats: z.array(z.string()).default([]) }).strict()
-const Message = z.object({ msgid: z.string().min(1), aibotid: z.string().min(1), chattype: z.enum(['single','group']), chatid: z.string().optional(),
-  from: z.object({ userid: z.string().min(1) }), create_time: z.number().optional(), msgtype: z.string(),
-  text: z.object({ content: z.string() }).optional(), voice: z.object({ content: z.string() }).optional(),
-  mixed: z.object({ msg_item: z.array(z.object({ msgtype: z.string(), text: z.object({ content: z.string() }).optional() })) }).optional(),
-  quote: z.object({ text: z.object({ content: z.string() }).optional() }).optional() })
 export function wecomTrigger(input: unknown, botId: string, config: z.infer<typeof WecomConfig>): Trigger | undefined {
-  const m = Message.parse(input)
+  const m = WecomMessage.parse(input)
   if (m.aibotid !== botId || m.from.userid === botId) return
   const direct = m.chattype === 'single', chat = direct ? m.from.userid : m.chatid
   if (!chat || (direct ? !config.directMessages : config.chats.length > 0 && !config.chats.includes(chat))) return
-  const text = m.text?.content ?? m.voice?.content ?? m.mixed?.msg_item.flatMap(item => item.text?.content ?? []).join('\n') ?? ''
-  if (!text.trim()) return // Non-text media is explicitly unsupported in the first version.
+  const text = wecomText(m) || `[${m.msgtype} message; read the WeCom message resource for saved attachments]`
   const id = key('wecom', botId, m.msgid), thread = `${chat}:${m.msgid}`
   return { id, source: 'wecom', threads: [{ source: 'wecom', id: thread }], actor: { source: 'wecom', id: m.from.userid }, human: true,
     addressed: direct ? 'direct' : 'mention', at: new Date(m.create_time ? m.create_time * 1000 : Date.now()).toISOString(),
     text: text + (m.quote?.text?.content ? `\n\n[Quoted text supplied in this message; not independently retrieved history]\n${m.quote.text.content}` : ''),
     channel: { source: 'wecom', thread: `wecom:${thread}`, address: { chat, direct: String(direct) } },
-    meta: { direct, chat, messageId: m.msgid } }
+    meta: { direct, chat, messageId: m.msgid, botId } }
 }
 export function wecomKind(send: NonNullable<SourceKind['channel']>['send']): SourceKind<z.infer<typeof WecomConfig>> {
   return {
-    kind: 'wecom', title: { zh: '企业微信', en: 'WeCom' }, description: { zh: '只接收机器人实际收到的私聊和群内 @ 消息；不读取群聊历史。', en: 'Only bot-delivered direct messages and group mentions; no group history.' },
+    kind: 'wecom', title: { zh: '企业微信', en: 'WeCom' }, description: { zh: '只接收机器人实际收到的私聊和群内 @ 消息；保存已收到的聊天历史和附件。', en: 'Only bot-delivered direct messages and group mentions; retains delivered history and attachments.' },
     schema: WecomConfig, health: ['wecom'], fields: [
       { key: 'credentialsFile', type: 'text', label: { zh: '私有机器人凭据文件', en: 'Private bot credentials file' } },
       { key: 'directMessages', type: 'switch', label: { zh: '接收私聊', en: 'Receive direct messages' } },
@@ -44,22 +39,29 @@ export function wecomKind(send: NonNullable<SourceKind['channel']>['send']): Sou
     },
     channel: { send, allowed: (address, config) => address.direct === 'true' ? config.directMessages : !config.chats.length || config.chats.includes(address.chat ?? ''),
       link: () => ({ url: '', label: { zh: '企业微信', en: 'WeCom' } }) },
-    threadContext: { messageId: t => t.id, read: async (_commands, trigger) => {
-      const messages = [{ id: trigger.id, from: trigger.actor.id, at: trigger.at, text: trigger.text }]
-      return { messages, body: { messages, limitation: 'Only this delivered message is available. No surrounding group history.' } }
+    threadContext: { messageId: t => t.id, read: async (commands, trigger, part, cursor) => {
+      const body = readWecom(commands.deployment.stateDir, trigger, `wecom/${trigger.id}/${part}${cursor ? `/${cursor}` : ''}`)
+      return { messages: body.messages, body, status: body.status,
+        next: 'next_resource' in body ? body.next_resource?.split('/').at(-1) : undefined }
     } },
   }
 }
 export const name = 'dsh-superagent-wecom'
 export const inject = ['orchestrator']
 export function apply(ctx: Context): void {
-  let client: WSClient | undefined, source: SourceContext
+  let client: WSClient | undefined, source: SourceContext, history: WecomHistory | undefined, activeBot = ''
   const kind = wecomKind(async (_host, message) => {
-    if (source.state.get(KV.wecom.sent(message.id))) return 'sent'
     if (!client?.isConnected) throw new Error('WeCom is disconnected')
     if (Buffer.byteLength(message.text, 'utf8') > 20480) throw new Error('WeCom reply exceeds 20480 bytes')
-    await client.sendMessage(message.channel.address.chat!, { msgtype: 'markdown', markdown: { content: message.text } })
-    source.state.set(KV.wecom.sent(message.id), true)
+    const botId = activeBot
+    if (!source.state.get(KV.wecom.sent(message.id))) {
+      await client.sendMessage(message.channel.address.chat!, { msgtype: 'markdown', markdown: { content: message.text } })
+      source.state.set(KV.wecom.sent(message.id), true)
+    }
+    const now = new Date().toISOString()
+    history?.put({ id: `out:${message.id}`, botId, chat: message.channel.address.chat!,
+      direct: message.channel.address.direct === 'true', from: botId, at: now, receivedAt: now,
+      timeSource: 'receipt', text: message.text, bot: true, attachments: [] })
     return 'sent'
   })
   ctx.effect(() => ctx.orchestrator.sources.register(kind))
@@ -68,6 +70,7 @@ export function apply(ctx: Context): void {
     const controller = new AbortController(); let current = '', chain = Promise.resolve()
     const run = async () => {
       await source.ready
+      history = new WecomHistory(source.deployment.stateDir)
       while (!controller.signal.aborted) {
         const config = source.config<z.infer<typeof WecomConfig>>('wecom')
         const signature = config ? JSON.stringify(config) : ''
@@ -77,13 +80,20 @@ export function apply(ctx: Context): void {
             try {
               if ((await stat(config.credentialsFile)).mode & 0o077) throw new Error('WeCom credentials must have mode 0600')
               const account = z.object({ botId: z.string(), secret: z.string() }).parse(JSON.parse(await readFile(config.credentialsFile, 'utf8')))
+              activeBot = account.botId
               client = new WSClient({ ...account, maxReconnectAttempts: -1, logger: { debug() {}, info() {}, warn() {}, error() {} } })
               client.on('authenticated', () => source.report('wecom', { state: 'ready', detail: 'Connected; only bot-delivered messages are visible' }))
               client.on('error', () => source.report('wecom', { state: 'error', detail: 'WeCom connection error; reconnecting' }))
               client.on('disconnected', () => source.report('wecom', { state: 'error', detail: 'WeCom disconnected' }))
-              for (const event of ['message.text', 'message.voice', 'message.mixed'] as const) client.on(event, frame => {
+              const connection = client
+              client.on('message', frame => {
+                // Start persistence/download immediately: WeCom attachment URLs expire in five minutes.
+                const archived = history!.receive(frame.body, account.botId, (url, aeskey) => connection.downloadFile(url, aeskey))
+                  .then(() => undefined, () => new Error('Cannot archive delivered message'))
                 chain = chain.then(async () => {
                   const latest = source.config<z.infer<typeof WecomConfig>>('wecom')
+                  const error = await archived
+                  if (error) throw error
                   if (controller.signal.aborted || !latest) return
                   const trigger = wecomTrigger(frame.body, account.botId, latest)
                   if (trigger) await source.receive(trigger)
@@ -97,6 +107,6 @@ export function apply(ctx: Context): void {
       }
     }
     const running = run()
-    return async () => { controller.abort(); client?.disconnect(); await running; await chain }
+    return async () => { controller.abort(); client?.disconnect(); await running; await chain; history?.close() }
   })
 }

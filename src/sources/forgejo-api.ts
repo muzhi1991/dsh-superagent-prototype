@@ -7,7 +7,7 @@ import { SetupError } from '../setup.ts'
 
 export const ForgejoConfig = z.object({
   repository: z.string().regex(/^(?:[\w.-]+\/[\w.-]+)?$/).default(''), credentialsFile: z.string().refine(s => !s || s.startsWith('/')).default(''),
-  cli: z.string().default(''),
+  cli: z.string().default(''), teaLogin: z.string().trim().default(''), commitEmail: z.union([z.literal(''), z.email()]).default(''),
   pollSeconds: z.number().int().min(10).max(3600).default(60),
   observeIssues: z.boolean().default(false), observeComments: z.boolean().default(false), observeCi: z.boolean().default(false),
 }).strict()
@@ -20,25 +20,34 @@ export async function credentials(file: string) {
   if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash || url.pathname !== '/') throw new Error('Forgejo URL must be an HTTPS origin')
   return { ...value, url: url.origin }
 }
-export async function forgejoFetch(file: string, path: string, method = 'GET', body?: unknown, signal?: AbortSignal): Promise<unknown> {
+export async function forgejoFetch(file: string, path: string, method = 'GET', body?: unknown, signal?: AbortSignal, format: 'json' | 'text' = 'json'): Promise<unknown> {
   if (/^\/|\.\.|^[a-z]+:/i.test(path)) throw new Error('Invalid Forgejo API path')
   const account = await credentials(file)
   const response = await fetch(`${account.url}/api/v1/${path}`, { method, redirect: 'error',
     headers: { Authorization: `token ${account.token}`, 'Content-Type': 'application/json' },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: AbortSignal.any([AbortSignal.timeout(30000), ...signal ? [signal] : []]) })
   if (!response.ok) throw new CliError(`Forgejo ${method} ${path.split('?')[0]} returned HTTP ${response.status}`, response.status)
-  return response.status === 204 ? null : response.json()
+  return response.status === 204 ? null : format === 'text' ? response.text() : response.json()
 }
 export async function resolveForgejo(machine: Machine, raw: unknown): Promise<Deployment> {
   try {
     const config = ForgejoConfig.parse(raw), account = await credentials(config.credentialsFile)
-    const user = z.object({ login: z.string() }).parse(await forgejoFetch(config.credentialsFile, 'user'))
+    const user = z.object({ login: z.string(), email: z.string().nullish() }).parse(await forgejoFetch(config.credentialsFile, 'user'))
     if (user.login !== account.login) throw new Error('Forgejo token belongs to a different user')
+    const commitEmail = config.commitEmail || user.email || ''
+    if (!z.email().safeParse(commitEmail).success) throw new Error('Configure Forgejo commitEmail: the authenticated account has no usable email')
     const repo = z.object({ full_name: z.string(), permissions: z.object({ push: z.boolean() }) }).parse(await forgejoFetch(config.credentialsFile, `repos/${config.repository}`))
     if (!repo.permissions.push) throw new Error('Forgejo agent needs repository write access')
-    return { ...machine, repository: repo.full_name, forgejo: { url: account.url, login: user.login, credentialsFile: config.credentialsFile, cli: config.cli },
-      github: { cli: 'tea', login: user.login, noreply: `${user.login}@${new URL(account.url).hostname}` } }
+    return { ...machine, repository: repo.full_name, forgejo: { url: account.url, login: user.login, credentialsFile: config.credentialsFile, cli: config.cli, teaLogin: config.teaLogin || user.login, commitEmail },
+      github: { cli: 'tea', login: user.login, noreply: commitEmail } }
   } catch (error) { throw new SetupError('environmentFailed', { output: error instanceof Error ? error.message : 'Forgejo setup failed' }) }
+}
+/** Deployment-wide, non-secret identity variables shared by prompts, prepare commands and child processes. */
+export function forgejoVariables(deployment: Deployment): Record<string, string> {
+  const forge = deployment.forgejo
+  return forge ? { DSH_SUPERAGENT_FORGEJO_REPOSITORY: deployment.repository, DSH_SUPERAGENT_FORGEJO_URL: forge.url,
+    DSH_SUPERAGENT_FORGEJO_ACCOUNT: forge.login, DSH_SUPERAGENT_FORGEJO_COMMIT_EMAIL: forge.commitEmail ?? '',
+    DSH_SUPERAGENT_FORGEJO_LOGIN: forge.teaLogin || forge.login } : {}
 }
 /** Shared readers use GitHub-shaped per_page parameters; translate only supported operations explicitly. */
 export async function forgejoRequest(deployment: Deployment, path: string, flags: string[], signal?: AbortSignal): Promise<unknown> {

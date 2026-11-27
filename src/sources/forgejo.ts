@@ -5,7 +5,8 @@ import { z } from 'zod'
 import { key, type Trigger } from '../core/index.ts'
 import { KV } from '../kv.ts'
 import { CliError } from '../infra/commands.ts'
-import { ForgejoConfig } from './forgejo-api.ts'
+import { ForgejoReviewComment, normalizeReviewComment } from './forgejo-review.ts'
+import { ForgejoConfig, forgejoVariables } from './forgejo-api.ts'
 import { githubKind } from './github.ts'
 import { githubThreadContext, pullChecks, ciSummary } from './github-read.ts'
 import { ciTrigger, commentTrigger, issueTrigger, CommentSchema, IssueSchema } from './github-trigger.ts'
@@ -25,6 +26,8 @@ export const forgejoKind: SourceKind<z.infer<typeof ForgejoConfig>> = {
     { key: 'repository', type: 'text', label: { zh: '仓库 owner/name', en: 'Repository owner/name' } },
     { key: 'credentialsFile', type: 'text', label: { zh: '私有凭据文件路径', en: 'Private credentials file path' } },
     { key: 'cli', type: 'text', label: { zh: '机器人专用 tea 命令', en: 'Isolated agent tea CLI' } },
+    { key: 'teaLogin', type: 'text', label: { zh: 'tea 登录别名（默认同机器人账号）', en: 'tea login alias (defaults to bot account)' } },
+    { key: 'commitEmail', type: 'text', label: { zh: '提交邮箱（默认读取机器人账号邮箱）', en: 'Commit email (defaults to bot account email)' } },
     { key: 'pollSeconds', type: 'number', min: 10, max: 3600, label: { zh: '轮询间隔（秒）', en: 'Poll interval (seconds)' } },
     ...['observeIssues', 'observeComments', 'observeCi'].map(key => ({ key, type: 'switch' as const, label: { zh: key === 'observeIssues' ? '观察新 Issue / PR' : key === 'observeComments' ? '观察评论' : '观察默认分支 CI', en: key } })),
   ],
@@ -49,8 +52,20 @@ export const forgejoKind: SourceKind<z.infer<typeof ForgejoConfig>> = {
     },
   },
   environment: {
-    variables: [{ key: 'DSH_SUPERAGENT_FORGEJO_REPOSITORY', description: { zh: 'Forgejo 仓库', en: 'Forgejo repository' } }, { key: 'DSH_SUPERAGENT_FORGEJO_URL', description: { zh: 'Forgejo 地址', en: 'Forgejo origin' } }],
-    values: ({ deployment }) => ({ DSH_SUPERAGENT_FORGEJO_REPOSITORY: deployment.repository, DSH_SUPERAGENT_FORGEJO_URL: deployment.forgejo?.url ?? '' }),
+    variables: [
+      { key: 'DSH_SUPERAGENT_FORGEJO_REPOSITORY', description: { zh: 'Forgejo 仓库 owner/name', en: 'Forgejo repository owner/name; use explicitly for tea operations' } },
+      { key: 'DSH_SUPERAGENT_FORGEJO_URL', description: { zh: 'Forgejo 地址', en: 'Forgejo origin' } },
+      { key: 'DSH_SUPERAGENT_FORGEJO_ACCOUNT', description: { zh: '已校验的机器人账号', en: 'Verified Forgejo bot account; use no other account or credential' } },
+      { key: 'DSH_SUPERAGENT_FORGEJO_COMMIT_EMAIL', description: { zh: '机器人提交邮箱', en: 'Commit email; use with the bot account unless Delivery names another author, overriding local defaults' } },
+      { key: 'DSH_SUPERAGENT_FORGEJO_LOGIN', description: { zh: 'tea 登录别名，不一定等于账号名', en: 'tea login alias; pass --login with this value (an alias need not equal the account name)' } },
+      { key: 'DSH_SUPERAGENT_FORGEJO_NUMBER', description: { zh: '来源 Issue/PR 编号，非 Forgejo 来源为空', en: 'Issue or PR number that started the ticket; empty for other Sources' } },
+      { key: 'DSH_SUPERAGENT_FORGEJO_PR_HEAD', description: { zh: '来源 PR 的 head 引用，非 PR 为空', en: 'Head ref refs/pull/<number>/head of the source PR; empty otherwise' } },
+    ],
+    values: ({ deployment, trigger }) => {
+      const number = trigger?.source === 'forgejo' ? Number(trigger.meta.number) || 0 : 0
+      return { ...forgejoVariables(deployment), DSH_SUPERAGENT_FORGEJO_NUMBER: number ? String(number) : '',
+        DSH_SUPERAGENT_FORGEJO_PR_HEAD: number && trigger?.meta.isPr === true ? `refs/pull/${number}/head` : '' }
+    },
   },
 }
 export async function pollForgejo(ctx: SourceContext, signal?: AbortSignal): Promise<void> {
@@ -95,9 +110,9 @@ export async function pollForgejo(ctx: SourceContext, signal?: AbortSignal): Pro
           await ctx.receive(asForgejo(commentTrigger(review, { number, isPr: true }, 'review', login)))
         }
         if (Number(review.comments_count) > 0) {
-          const inline = await commands.pages(CommentSchema, `pulls/${number}/reviews/${review.id}/comments`)
+          const inline = (await commands.api(z.array(z.array(ForgejoReviewComment)), `pulls/${number}/reviews/${review.id}/comments`, '--paginate', '--slurp')).flat()
           for (const comment of inline) if (comment.user.login !== login && (comment.updated_at ?? comment.created_at ?? '') >= since) {
-            await ctx.receive(asForgejo(commentTrigger({ ...comment, line: comment.line ?? (Number(comment.position) || null) }, { number, isPr: true }, 'inline', login)))
+            await ctx.receive(asForgejo(commentTrigger(normalizeReviewComment(comment), { number, isPr: true }, 'inline', login)))
           }
         }
       }

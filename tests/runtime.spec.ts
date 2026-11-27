@@ -20,6 +20,7 @@ import { KV } from '../src/kv.ts'
 import { SettingsSchema, policyVersion, type SettingsOrigin } from '../src/policy.ts'
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { feishuKind } from '../src/sources/feishu.ts'
+import { wecomKind } from '../src/sources/wecom.ts'
 import { githubKind, pollRound } from '../src/sources/github.ts'
 import { CliError, Commands } from '../src/infra/commands.ts'
 import { UserError, key, runningAssignment, said, threadKey, waitsForPerson, type Trigger } from '../src/core/index.ts'
@@ -43,6 +44,7 @@ let controller: { create: ReturnType<typeof vi.fn>; selectModel: ReturnType<type
 type RegisteredTool = { name: string; output: { render: (args: unknown, result: unknown) => unknown }; execute: (args: unknown, execution: { signal: AbortSignal }) => Promise<unknown> }
 let tools: Map<string, Map<string, RegisteredTool>>
 type Section = { name: string; text: (context: { signal?: AbortSignal }) => string; interpolate?: boolean }
+let registeredSkills: Map<string, Set<string>>
 let sections: Map<string, Section>
 type Guard = (execution?: { name: string; arguments: unknown }) => string | undefined
 let guards: Map<string, Guard>
@@ -156,6 +158,7 @@ beforeEach(async () => {
   agents = new Map()
   tools = new Map()
   sections = new Map()
+  registeredSkills = new Map()
   guards = new Map()
   restricts = new Map()
   deliveries = vi.fn()
@@ -180,7 +183,9 @@ beforeEach(async () => {
           restricts.set(sessionId, [...restricts.get(sessionId) ?? [], rule]); return () => {}
         }),
         guard: vi.fn((check: Guard) => { guards.set(sessionId, check); return () => {} }) })
-      agentCtx.reflect.provide('skills', { register: () => () => {} })
+      const skillNames = new Set<string>()
+      registeredSkills.set(sessionId, skillNames)
+      agentCtx.reflect.provide('skills', { register: (skill: { name: string }) => { skillNames.add(skill.name); return () => skillNames.delete(skill.name) } })
       agentCtx.reflect.provide('systemPrompt', { section: (spec: Section) => { sections.set(sessionId, spec); return () => {} } })
       const inbox = { nextTurn: [] as UserMessage[], nextStep: [] as UserMessage[],
         // A pending message taken out, as DSH's inbox does by its id.
@@ -238,6 +243,22 @@ it('relays an explicit member mention as a candidate and creates the ticket, ack
     thread: `feishu:${CHAT}:om_1`, text: trigger.text }) })
   expect(first.trigger).not.toHaveProperty('read')
   expect(await route({ kind: 'accept', trigger_id: trigger.id, title: 'again', worktree_name: worktreeName, acknowledgement: 'x' })).toMatchObject({ ticket: { ticket_id: ticket.id } })
+})
+
+it('classifies a configured review account as a bot before engine intake', async () => {
+  const settings = runtime.store.settings()
+  runtime.store.saveSettings({ ...settings, policy: { ...settings.policy, sources: {
+    ...settings.policy.sources, github: { ...settings.policy.sources.github!, bots: [{ id: 'bot-reviewer' }] },
+  } } })
+  const trigger: Trigger = { id: 'review-bot-event', source: 'github', actor: { source: 'github', id: 'BOT-REVIEWER' },
+    human: true, at: new Date().toISOString(), text: '/review feedback', threads: [{ source: 'github', id: '12' }],
+    meta: { kind: 'comment', number: 12, isPr: true } }
+  await receive(trigger)
+  expect(runtime.store.triggers.get(trigger.id)?.human).toBe(false)
+  expect(runtime.store.tickets.open()).toHaveLength(0)
+  const person = { ...trigger, id: 'human-review-event', actor: { source: 'github', id: 'alice' } }
+  await receive(person)
+  expect(runtime.store.triggers.get(person.id)?.human).toBe(true)
 })
 
 it('fans a person\'s later thread message out to the live worker as context and tells the orchestrator, without an Eval', async () => {
@@ -1793,4 +1814,34 @@ it('keeps the Policy the main Session judges by in its prompt, after admission a
   await runtime.settings.save('policy', { ...saved.policy, rules: rules.map(rule => ({ ...rule, enabled: false })) }, runtime.store.blockRevision('policy'), 'panel')
   expect(policy()).toContain('No rule is enabled: a proactive candidate can only be ignored.')
   expect(policy()).toContain('The accept mode and the rules decide proactive candidates only')
+})
+
+it('refreshes registered skills on source changes without a prompt revision, including uninstall', async () => {
+  const { sessionId } = await acceptedTicket()
+  const config = runtime.prompts.current().config
+  const revision = runtime.prompts.current().revision
+  const ids = [runtime.masterId, sessionId]
+  for (const id of ids) {
+    sections.get(id)!.text({ signal: new AbortController().signal })
+    expect(registeredSkills.get(id)).toContain('dsh-superagent-github')
+  }
+  const settings = runtime.store.settings()
+  runtime.store.saveSettings({ ...settings, sources: { ...settings.sources,
+    github: { ...settings.sources.github!, enabled: false },
+    wecom: { enabled: true, config: { credentialsFile: '/private/bot.json' } } } })
+  expect(runtime.prompts.preview(config).skills).not.toHaveProperty('wecom')
+  const remove = runtime.sources.register(wecomKind(async () => 'sent'))
+  expect(runtime.prompts.preview(config).skills).toHaveProperty('wecom')
+  expect(runtime.prompts.preview(config).skills).not.toHaveProperty('github')
+  for (const id of ids) {
+    sections.get(id)!.text({ signal: new AbortController().signal })
+    expect(registeredSkills.get(id)).not.toContain('dsh-superagent-github')
+    expect(registeredSkills.get(id)).toContain('dsh-superagent-wecom')
+  }
+  remove()
+  for (const id of ids) {
+    sections.get(id)!.text({ signal: new AbortController().signal })
+    expect(registeredSkills.get(id)).not.toContain('dsh-superagent-wecom')
+  }
+  expect(runtime.prompts.current().revision).toBe(revision)
 })

@@ -1,0 +1,22 @@
+services:
+  reviewer:
+    image: pr-agent:v0.50.0-gitea
+    container_name: pr-agent-reviewer
+    restart: unless-stopped
+    env_file: reviewer.env
+    command: [python, -m, gunicorn, -k, uvicorn_worker.UvicornWorker, -c, pr_agent/servers/gunicorn_config.py, review_only:app]
+    volumes:
+      - ./review_only.py:/app/review_only.py:ro
+    networks:
+      forgejo:
+        aliases: [pr-agent-reviewer]
+    mem_limit: 2g
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: '3'
+networks:
+  forgejo:
+    external: true
+    name: forgejo-v17_default

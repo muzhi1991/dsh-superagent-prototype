@@ -247,7 +247,7 @@ function collect(host: Host, { a, b, workerA, workerB, refusal }: Awaited<Return
       surfaces.push({ where: `${role} prompt ${name}`, owner: PROMPTS, role: shared.has(name) ? 'both' : role, text })
     }
     // The revision line, the execution environment and the note on a proactive ticket come from the runtime.
-    const generated = parts.reduce((text, part) => text.replace(part.text, ''), host.sections.get(sessionId)!({}))
+    const generated = parts.reduce((text, part) => text.replace(part.text, ''), host.sections.get(sessionId)!({ signal: new AbortController().signal }))
     surfaces.push({ where: `${role} prompt from the runtime`, owner: SESSIONS, role, text: generated })
   }
   for (const [role, sessionId] of [['orchestrator', runtime.masterId], ['worker', workerA]] as const) {

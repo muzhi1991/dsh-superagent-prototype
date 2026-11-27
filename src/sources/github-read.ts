@@ -1,5 +1,7 @@
 /** Read-only GitHub repository, conversation, and CI check inspection for assessments and workers. */
 import { z } from 'zod'
+import { readForgejoActions } from './forgejo-actions.ts'
+import { forgejoReviewComments, forgejoConversations, conversationKey, normalizeReviewComment, reviewLocation } from './forgejo-review.ts'
 import type { ThreadFact } from '../core/index.ts'
 import { validItems, type Commands, type Tally } from '../infra/commands.ts'
 import { CommentSchema, IssueSchema, isHumanLogin, reviewPlace, type GithubComment } from './github-trigger.ts'
@@ -29,7 +31,7 @@ export function ciSummary(snapshot: CiSnapshot, where: string, read: string): st
   const names = (list: string[]) => list.slice(0, 5).join(', ') + (list.length > 5 ? `, and ${list.length - 5} more` : '')
   const at = `on ${where} at ${snapshot.head.slice(0, 7)}`
   const still = running.length ? `; ${running.length} still running` : ''
-  const line = failed.length ? `CI failed ${failed.length}/${results.length} ${at}: ${names(failed)}${still}`
+  const line = !results.length ? `CI has no reported checks ${at}` : failed.length ? `CI failed ${failed.length}/${results.length} ${at}: ${names(failed)}${still}`
     : running.length ? `CI running ${running.length}/${results.length} ${at}: ${names(running)}`
       : `CI passed ${results.length}/${results.length} ${at}`
   return `${line}\nRead ${read} for every check.`
@@ -59,8 +61,14 @@ export async function readRepositoryPath(commands: Commands, path: string, kind:
 /** Reads check runs and commit statuses for a commit without emitting a trigger. */
 export async function pullChecks(commands: Commands, head: string, tally?: Tally): Promise<CiSnapshot> {
   if (commands.deployment.forgejo) {
-    const status = await commands.api(z.object({ statuses: z.array(StatusSchema).nullish().transform(value => value ?? []) }), `commits/${head}/status`)
-    return { head, checks: [], statuses: status.statuses.sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))) }
+    const schema = z.object({ statuses: z.array(z.looseObject({ context: z.string(), status: z.string() })).nullish() })
+    const statuses = new Map<string, Status>()
+    for (let page = 1; page <= 1000; page++) {
+      const result = await commands.api(schema, `commits/${head}/status?limit=50&page=${page}`)
+      for (const item of result.statuses ?? []) if (!statuses.has(item.context)) statuses.set(item.context, { context: item.context, state: item.status })
+      if ((result.statuses?.length ?? 0) < 50) return { head, checks: [], statuses: [...statuses.values()].sort((a, b) => a.context.localeCompare(b.context)) }
+    }
+    throw new Error('Forgejo commit status pagination exceeded limit')
   }
   const page = z.looseObject({ check_runs: z.array(z.unknown()) })
   const pages = await commands.api(z.array(page), `commits/${head}/check-runs?per_page=100`, '--paginate', '--slurp')
@@ -78,7 +86,11 @@ function githubMessage(item: GithubComment, text: string, id: string): ContextMe
   const line = item.line ?? item.original_line
   return { id, from: item.user.login, at: item.created_at ?? item.submitted_at ?? '', text,
     ...!isHumanLogin(item.user) ? { bot: true } : {}, ...item.html_url ? { url: item.html_url } : {},
-    ...item.path ? { path: item.path, ...line != null ? { line } : {} } : {} }
+    ...item.path ? { path: item.path, ...line != null ? { line } : {} } : {},
+    ...(typeof item.pull_request_review_id === 'number' && typeof item.position === 'number' ? {
+      review_id: item.pull_request_review_id, side: item.position > 0 ? 'new' : 'old',
+      extra_lines_count: item.extra_lines_count ?? 0, resolver: item.resolver ?? null, commit_id: item.commit_id,
+    } : {}) }
 }
 const reviewText = (review: GithubComment): string =>
   [review.state && review.state !== 'COMMENTED' ? review.state : '', review.body ?? ''].filter(Boolean).join('\n\n')
@@ -87,10 +99,12 @@ const DescriptionSchema = IssueSchema.extend({
   head: z.looseObject({ ref: z.string() }).nullish(), base: z.looseObject({ ref: z.string() }).nullish(),
 })
 async function reviewThread(commands: Commands, number: number, comment: number, tally?: Tally): Promise<GithubComment[]> {
-  const comments = commands.deployment.forgejo
-    ? (await Promise.all((await commands.pages(CommentSchema, `pulls/${number}/reviews`, tally)).map(review =>
-      commands.pages(CommentSchema, `pulls/${number}/reviews/${review.id}/comments`, tally)))).flat()
-    : await commands.pages(CommentSchema, `pulls/${number}/comments?per_page=100`, tally)
+  if (commands.deployment.forgejo) {
+    const comments = await forgejoReviewComments(commands, number)
+    const selected = comments.find(item => item.id === comment)
+    return selected ? comments.filter(item => conversationKey(item) === conversationKey(selected)).map(normalizeReviewComment) : []
+  }
+  const comments = await commands.pages(CommentSchema, `pulls/${number}/comments?per_page=100`, tally)
   const root = comments.find(item => item.id === comment)?.in_reply_to_id ?? comment
   return comments.filter(item => item.id === root || item.in_reply_to_id === root)
     .sort((a, b) => (a.created_at ?? '').localeCompare(b.created_at ?? ''))
@@ -107,7 +121,18 @@ function threadMessages(thread: GithubComment[], id: (comment: GithubComment) =>
  * `{ id, from, at, text, reply_to?, path?, line?, url }` messages rather than raw GitHub API records.
  */
 export async function readGithub(commands: Commands, resource: string): Promise<unknown> {
+  if (commands.deployment.forgejo && resource.startsWith('github/actions/')) return readForgejoActions(commands, resource)
   // A commit's CI, such as the default branch's, which no PR names.
+  const conversations = /^github\/pulls\/([1-9]\d*)\/threads$/.exec(resource)
+  if (commands.deployment.forgejo && conversations) {
+    const comments = await forgejoReviewComments(commands, Number(conversations[1]))
+    return { grouping: 'forgejo_review_file_side_display_line', comments_count: comments.length,
+      threads: forgejoConversations(comments).map(group => ({
+        review_id: group[0]!.pull_request_review_id, path: group[0]!.path,
+        location: reviewLocation(group[0]!),
+        messages: threadMessages(group.map(normalizeReviewComment), item => String(item.id)),
+      })) }
+  }
   const commit = /^github\/commits\/([0-9a-f]{7,40})\/checks$/.exec(resource)
   if (commit) return pullChecks(commands, commit[1]!)
   const match = /^github\/(issues|pulls)\/([1-9]\d*)(?:\/(comments|reviews|checks|thread)(?:\/([1-9]\d*))?)?$/.exec(resource)

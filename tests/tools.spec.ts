@@ -3,6 +3,8 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { TICKET_STATES } from '../src/app/cards.ts'
 import { builtInBase, builtInParts, defaultPrompts } from '../src/app/prompts.ts'
 import { UserError } from '../src/core/index.ts'
+import { WecomHistory } from '../src/sources/wecom-history.ts'
+import { wecomTrigger, WecomConfig } from '../src/sources/wecom.ts'
 import { KV } from '../src/kv.ts'
 import { RESOURCES } from '../src/app/resources.ts'
 import { CliError, Commands } from '../src/infra/commands.ts'
@@ -488,4 +490,29 @@ it('gives a worker the other messages of the request its ticket was accepted fro
   const page = await h.runTool(`worker-${ticket.id}`, 'orchestrator_read', { resource: `ticket/${ticket.id}` })
   expect(page).toMatchObject({ batch: [{ trigger_id: other, read: `trigger/${other}` }] })
   expect(await h.runTool(`worker-${ticket.id}`, 'orchestrator_read', { resource: `trigger/${other}` })).toMatchObject({ trigger_id: other })
+})
+
+
+it('anchors WeCom history to a worker-accessible trigger and keeps other conversations out', async () => {
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  const message = (id: string, chatid: string) => ({ msgid: id, aibotid: 'bot', chattype: 'group', chatid,
+    from: { userid: 'alice' }, msgtype: 'text', text: { content: id } })
+  const own = wecomTrigger(message('own', 'project'), 'bot', WecomConfig.parse({}))!
+  const other = wecomTrigger(message('other', 'private'), 'bot', WecomConfig.parse({}))!
+  h.runtime.store.triggers.save(own); h.runtime.store.triggers.save(other)
+  const archive = new WecomHistory(h.directory)
+  try {
+    for (const m of [message('own', 'project'), message('context-only', 'project'), message('other', 'private')]) {
+      await archive.receive(m, 'bot', async () => ({ buffer: Buffer.alloc(0) }))
+    }
+  } finally { archive.close() }
+  const worker = (id: string, offset = 0) => h.runTool(sessionId, 'orchestrator_read', { resource: `wecom/${id}/thread`, offset })
+  await expect(worker(own.id)).rejects.toThrow()
+  h.runtime.store.tickets.save({ ...ticket, origin: { ...ticket.origin, triggerIds: [...ticket.origin.triggerIds, own.id] } })
+  const result = await worker(own.id) as { text: string }
+  const body = JSON.parse(result.text)
+  expect(body.messages.map((m: {text: string}) => m.text)).toEqual(['own', 'context-only'])
+  expect(body.messages.map((m: {text: string}) => m.text)).not.toContain('other')
+  await expect(worker(other.id)).rejects.toThrow()
+  await expect(worker(other.id, 1)).rejects.toThrow()
 })
