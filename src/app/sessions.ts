@@ -20,6 +20,10 @@ import type { Store } from './store.ts'
 import { KV } from '../kv.ts'
 import type { RegisterTool, Tool } from './tools/tool.ts'
 
+/** Optional host-level Paseo discovery/observation; mutations stay in the Ticket binding adapter. */
+const PASEO_READ_TOOLS = ['list_profiles', 'list_hosts', 'get_agent_status', 'get_agent_activity',
+  'list_agents', 'list_workspaces', 'list_providers', 'inspect_provider'].map(name => `mcp__paseo__${name}`)
+
 /** Host dependencies used by `Sessions`. */
 export interface SessionsHost {
   /** DSH Cordis context: sessions, agents, persistence, and their events. */
@@ -289,7 +293,7 @@ export class Sessions {
   private workOnly(agent: Agent, ticketId: string): (() => void)[] {
     const store = this.host.store
     const parent = scopeParentOf(agent)
-    const allow = WORK_TOOLS.filter(name => agent.ctx.tools.get(name, parent))
+    const allow = [...WORK_TOOLS, ...PASEO_READ_TOOLS].filter(name => agent.ctx.tools.get(name, parent))
     return [agent.ctx.tools.restrict({ allow }), agent.ctx.tools.guard(() => {
       const current = store.tickets.get(ticketId)
       return !current || !liveTicket(current) ? 'Ticket ended; new work needs a new authorized ticket' : undefined

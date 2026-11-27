@@ -80,6 +80,9 @@
               maxWaitTimeoutMs: 5000
           - id: skill-filesystem
             name: '@deepseek-ai/dsh-skill-filesystem'
+            config:
+              includeDefaultRoots: !!js "!process.env.DSH_SUPERAGENT_PASEO_SKILL"
+              customSkillDirs: !!js "process.env.DSH_SUPERAGENT_PASEO_SKILL ? [process.env.DSH_SUPERAGENT_PASEO_SKILL] : []"
           - id: tool-skill
             name: '@deepseek-ai/dsh-tool-skill'
           - id: compaction

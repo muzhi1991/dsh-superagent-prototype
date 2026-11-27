@@ -30,7 +30,8 @@
     "skills",
     "scripts/forgejo-credential.mjs",
     "scripts/paseo-agent.mjs",
-    "docs/paseo-delegation.md"
+    "docs/paseo-delegation.md",
+    "scripts/paseo-profile.mjs"
   ],
   "dsh": {
     "bundle": {
@@ -63,7 +64,9 @@
   "dependencies": {
     "@wecom/aibot-node-sdk": "1.0.7",
     "proper-lockfile": "4.1.2",
-    "zod": "4.4.3"
+    "zod": "4.4.3",
+    "@getpaseo/client": "0.17.5",
+    "@modelcontextprotocol/sdk": "1.29.0"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "4.0.5-alpha.1",

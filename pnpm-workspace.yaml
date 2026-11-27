@@ -1,0 +1,4 @@
+minimumReleaseAgeExclude:
+  - '@getpaseo/client@0.17.5'
+  - '@getpaseo/protocol@0.17.5'
+  - '@getpaseo/relay@0.17.5'

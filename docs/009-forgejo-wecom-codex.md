@@ -1,6 +1,6 @@
 # Forgejo, WeCom and Codex
 
-This fork adds optional Sources to the original Router → Ticket → DSH Worker design. The Worker can delegate to a persistent Paseo Agent through the Paseo CLI bridge (`docs/paseo-delegation.md`), retaining verification, remote publication and reporting. The official one-shot Codex provider below remains an alternative for deployments that do not need continuation. The domain engine and authorization model are unchanged.
+This fork adds optional Sources to the original Router → Ticket → DSH Worker design. The Worker delegates substantive work to a persistent Paseo Orchestrator selected from live Agent profiles, retaining lightweight result checks, remote publication and reporting. See [Paseo delegation](paseo-delegation.md) for the current MCP/SDK/CLI setup. The official one-shot Codex provider below remains an alternative for deployments that do not need continuation. The domain engine and authorization model are unchanged.
 
 ## Install into an independent profile
 

@@ -6,6 +6,7 @@ import { mkdir, readFile, writeFile, rename, realpath } from 'node:fs/promises'
 import { resolve, join, relative, isAbsolute } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import lockfile from 'proper-lockfile'
+import { resolveProfile, launchProfileAgent, delegationPrompt } from './paseo-profile.mjs'
 
 const exec = promisify(execFile)
 const json = async file => JSON.parse(await readFile(file, 'utf8'))
@@ -31,7 +32,8 @@ export async function command(args) {
     if (action === 'stop') return { stopped: false, configured: false }
     throw new Error('Paseo is not configured for this deployment')
   }
-  if (!config.cli || !config.home || !config.projectId || !config.workRoot || !config.provider || !config.mode) throw new Error('Incomplete paseo.json')
+  if (!config.cli || !config.home || !config.projectId || !config.workRoot || (!config.profile && (!config.provider || !config.mode)) || (config.profile && !config.mcpUrl)) throw new Error('Incomplete paseo.json')
+  if (config.profile && options.thinking) throw new Error('Profile controls reasoning; update Paseo settings instead of overriding --thinking')
   const thinking = options.thinking ?? config.thinking
   const directory = join(state, 'paseo-bindings')
   await mkdir(directory, { recursive: true, mode: 0o700 })
@@ -41,6 +43,17 @@ export async function command(args) {
   const cli = async (argv, timeout = 60_000) => {
     const { stdout } = await exec(config.cli, ['--home', config.home, ...argv, '--json'], { env, timeout, maxBuffer: 16 * 1024 * 1024 })
     return argv[0] === 'logs' ? stdout : JSON.parse(stdout)
+  }
+  const descendants = async root => {
+    const agents = await cli(['ls', '--global', '--background'])
+    const ids = new Set([root]), children = []
+    for (let added = true; added;) {
+      added = false
+      for (const agent of agents) if (!ids.has(agent.id) && ids.has(agent.labels?.['paseo.parent-agent-id'])) {
+        ids.add(agent.id); children.push(agent); added = true
+      }
+    }
+    return children
   }
   const check = async binding => {
     if (binding.home !== config.home || binding.projectId !== config.projectId) throw new Error('Binding belongs to a different Paseo deployment; explicit migration required')
@@ -60,7 +73,22 @@ export async function command(args) {
     if (action === 'status') return { binding, agent }
     const seconds = Number(options.seconds ?? 1200)
     if (!Number.isInteger(seconds) || seconds < 1 || seconds > 1500) throw new Error('--seconds must be 1..1500')
-    const result = await cli(['wait', binding.agentId, '--timeout', `${seconds}s`], (seconds + 15) * 1000)
+    const deadline = Date.now() + seconds * 1000
+    const remaining = () => Math.max(1, Math.ceil((deadline - Date.now()) / 1000))
+    let result
+    // A Paseo parent may end its turn while its children run. Keep that wait inside
+    // the adapter rather than asking Worker to poll or send a duplicate follow-up.
+    do {
+      result = await cli(['wait', binding.agentId, '--timeout', `${remaining()}s`], (remaining() + 15) * 1000)
+      if (!binding.profile || result.status !== 'idle') break
+      const children = await descendants(binding.agentId)
+      const running = children.find(child => child.status === 'running')
+      if (!running) break
+      const childResult = await cli(['wait', running.id, '--timeout', `${remaining()}s`], (remaining() + 15) * 1000)
+      if (childResult.status !== 'idle') { result = { ...childResult, childAgentId: running.id }; break }
+      await new Promise(resolve => setTimeout(resolve, 500)) // Allow the child's completion notification to resume its parent.
+    } while (Date.now() < deadline)
+    if (Date.now() >= deadline && result.status === 'idle') result = { ...result, status: 'timeout' }
     const activity = await cli(['logs', binding.agentId, '--tail', '30'])
     return { binding, result, activity }
   }
@@ -79,7 +107,21 @@ export async function command(args) {
       await save(file, binding)
       if (!binding.agentId) return { stopped: false, bound: false, cancelled: true }
       await check(binding)
-      return { binding, result: await cli(['stop', binding.agentId]) }
+      const result = await cli(['stop', binding.agentId])
+      const stoppedChildren = []
+      const visited = new Set([binding.agentId])
+      const stopChildren = async parent => {
+        const children = await cli(['ls', '--global', '--background', '--label', `paseo.parent-agent-id=${parent}`])
+        for (const child of children) {
+          if (visited.has(child.id)) continue
+          visited.add(child.id)
+          await cli(['stop', child.id])
+          stoppedChildren.push(child.id)
+          await stopChildren(child.id)
+        }
+      }
+      if (binding.profile) await stopChildren(binding.agentId)
+      return { binding, result, stoppedChildren }
     }
     if (action === 'send') {
       binding = await readBinding()
@@ -142,14 +184,19 @@ export async function command(args) {
     const task = await readFile(options['prompt-file'], 'utf8')
     const branch = (await exec('git', ['-C', cwd, 'branch', '--show-current'], { env })).stdout.trim()
     const identity = config.env ?? {}
-    const prefix = `You are the delegated agent for Ticket ${options.ticket}, in ${cwd}, branch ${branch || '(detached; research only)'}. Do the assigned research, planning, debugging, review, environment setup, implementation or explicitly authorized Wiki operation. Own substantive verification and self-review. For code changes, test locally and make small local commits with the configured Git identity; leave push, Issue/PR management, remote CI dispatch and external messaging to the DSH Worker. Report completed or blocked status, conclusions/artifact links, commit IDs, checks actually run, limitations and required remote CI parameters. On failure report the actual cause and partial outcome; do not claim completion. Follow repository AGENTS.md. Work only within this assignment; do not create additional agents unless explicitly delegated.\n\n`
+    const profile = config.profile ? await resolveProfile(config) : undefined
+    const prompt = delegationPrompt(binding, branch, task, profile)
+    if (profile) {
+      binding.profile = profile
+      binding.provider = profile.provider
+    }
     const argv = ['run', '--workspace', binding.workspaceId, '--provider', config.provider, '--mode', config.mode, '--title', title, '--label', `superagent-binding=${binding.label}`, '--no-wait']
     if (config.model) argv.push('--model', config.model)
     if (thinking) argv.push('--thinking', thinking)
     for (const [key, value] of Object.entries(identity)) argv.push('--env', `${key}=${value}`)
     binding.launchAttempted = new Date().toISOString()
     await save(file, binding)
-    const agent = await cli([...argv, prefix + task])
+    const agent = profile ? await launchProfileAgent(config, binding, profile, prompt) : await cli([...argv, prompt])
     if (!agent.agentId) throw new Error('Paseo did not return an agentId')
     binding.agentId = agent.agentId
     await save(file, binding)

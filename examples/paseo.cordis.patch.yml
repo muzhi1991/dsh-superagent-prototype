@@ -1,0 +1,9 @@
+# Optional addition to an existing Superagent profile. Use a host-level Paseo MCP
+# endpoint, not a URL carrying callerAgentId from another conversation.
+- insert:
+    - id: dsh-paseo-mcp
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        transport: streamable-http
+        serverName: paseo
+        url: http://127.0.0.1:6767/mcp/agents
