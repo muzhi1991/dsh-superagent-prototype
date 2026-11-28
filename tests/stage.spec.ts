@@ -16,6 +16,7 @@ describe('ticketStage', () => {
   it.each([
     ['an undelivered Input', ticket({ delivery: { error: 'offline', at: '' } }), { stage: 'person', action: 'delivery' }],
     ['delivery before answer and review', ticket({ delivery: { error: 'offline', at: '' }, attention, assignments: [reported('ready')] }), { stage: 'person', action: 'delivery' }],
+    ['an answered Attention across restart', ticket({ attention, assignments: [{ ...reportedAt('progress'), state: 'ended' }, assignment({ deliveredAt: 'later' })] }), { stage: 'working' }],
     ['an Attention', ticket({ attention }), { stage: 'person', action: 'answer' }],
     ['answer before review', ticket({ attention, assignments: [reported('ready')] }), { stage: 'person', action: 'answer' }],
     ['answer before a failure', ticket({ attention, assignments: [reported('failed')] }), { stage: 'person', action: 'answer' }],

@@ -361,6 +361,25 @@ describe('a worker whose work runs in the background', () => {
   it('frees the slot of a worker that asks a person a question with a progress report', async () => {
     await handsOff({ state: 'progress', summary: 'The server runs.', human_action: 'Does the button look right?' })
   })
+  it('keeps a resumed assignment waiting for its job after an answer to an older attention report', async () => {
+    const one = await h.acceptedTicket(feishu('1', '@bot research'))
+    const ticket = () => h.runtime.store.tickets.get(one.ticket.id)!
+    await h.runTool(one.sessionId, 'orchestrator_report', { state: 'progress', summary: 'Stage one done', human_action: 'Run stage two?' })
+    idle(one.sessionId); await h.runtime.idle()
+    await new Promise(resolve => setTimeout(resolve, 5))
+    h.runtime.engine.note(one.ticket.id, 'Approved stage two; continue the existing agent.')
+    await h.runtime.idle()
+    h.runtime.executor.resume(); await h.runtime.idle()
+    await vi.waitFor(() => expect(ticket().assignments).toHaveLength(2))
+    await vi.waitFor(() => expect(latestAssignment(ticket())?.deliveredAt).toBeTruthy())
+    const job = h.jobs.run(one.sessionId, 'paseo wait')
+    idle(one.sessionId); await h.runtime.idle()
+    await new Promise(resolve => setTimeout(resolve, 10))
+    expect(h.runtime.executor.activeCount()).toBe(1)
+    expect(h.jobs.service.wait).not.toHaveBeenCalledWith(job, expect.any(Number), one.sessionId, expect.anything())
+    h.jobs.end(job)
+    expect(h.agents.get(one.sessionId)!.status).toBe('running')
+  })
   it('leaves the background work of a turn a person started in the worker\'s Session after a hand-off to that turn', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
     const agent = h.agents.get(one.sessionId)!

@@ -619,7 +619,7 @@ export class DshExecutor implements Executor {
     // A worker whose last word was its result, a question for a person, or a blocked or failed report handed off to a person;
     // an Input delivered after its result or question is new work.
     const handedOff = (stored: Ticket) => {
-      const assignment = runningAssignment(stored), report = assignment?.report
+      const assignment = runningAssignment(stored), report = latestReport(stored)
       const since = !!assignment?.deliveredAt && !!report && assignment.deliveredAt >= report.at
       return ((report?.state === 'ready' || !!stored.attention) && !since) || waitsForPerson(stored)
     }
