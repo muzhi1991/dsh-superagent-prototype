@@ -14,13 +14,21 @@ interface Jobs {
   readonly events: { subscribe(filter: { owner: string }, listener: (event: { type: string }) => void): () => void }
 }
 /** What the Executor uses of DSH's subagents: joining a worker's subagents that work, its subagents, and releasing them. */
-interface Subagents {
+interface LegacySubagents {
   waitForChildren(parent: Agent): Promise<boolean>
   listChildren(parentSessionId: string): Promise<readonly { id: string; mode?: string }[]>
   drainChildren(parent: Agent, childIds: readonly string[]): Promise<void>
 }
 /** How long a stop waits for a killed job to end, collecting its end so the worker is not woken to hear of it. */
 const KILL_WAIT_MS = 10_000
+/** DSH 0.2.2-rc.5 keeps interrupted descendants resident for later messages. */
+interface TreeSubagents {
+  waitForTreeWork(root: Agent): Promise<boolean>
+  listDescendants(rootSessionId: string): Promise<readonly { kind: 'child' | 'diagnostic'; id: string; mode?: string }[]>
+  interrupt(id: string, authority: { kind: 'ancestor'; agent: Agent }): void
+}
+type Subagents = LegacySubagents | TreeSubagents
+
 /** How long a release of subagents may take; it can hold up a shutdown, so DSH's own callers bound it too. */
 const DRAIN_LIMIT_MS = 10_000
 /** How long one wait that collects a job's end runs; one that ends with the job running is followed by the next. */
@@ -49,7 +57,8 @@ const joins = new WeakMap<Agent, Promise<boolean>>()
 function childrenEnd(subagents: Subagents, agent: Agent): Promise<boolean> {
   let join = joins.get(agent)
   if (!join) {
-    join = subagents.waitForChildren(agent).finally(() => { joins.delete(agent) })
+    join = ('waitForTreeWork' in subagents ? subagents.waitForTreeWork(agent) : subagents.waitForChildren(agent))
+      .finally(() => { joins.delete(agent) })
     joins.set(agent, join)
   }
   return join
@@ -134,17 +143,37 @@ export async function collectJob(ctx: Context, sessionId: string, job: { id: str
 }
 
 /**
- * Release the worker's live subagents, for a bounded time. DSH delivers each one's end to the worker before the release
- * returns, which wakes it, so the worker's turn is cancelled after, keeping its inbox when `keepInbox`, and the stop ends
- * with that turn. Its Session still admits subagents.
+ * Stop the worker's live descendants for a bounded time, retaining its ability to delegate later. Older DSH releases
+ * children; rc.5 interrupts resident tree members. Their ends can wake the worker, so cancel its turn afterwards,
+ * keeping its inbox when `keepInbox`.
  */
 export async function stopSubagents(ctx: Context, agent: Agent, keepInbox = false): Promise<void> {
   const subagents = subagentsOf(ctx)
   if (!subagents) return
-  // External children deliberately have no local Agent; drain them through the runtime too.
-  const live = (await subagents.listChildren(agent.id)).filter(child => child.mode === 'external' || ctx.agents.get(child.id as SessionId)).map(child => child.id)
-  if (!live.length) return
-  try { await until(subagents.drainChildren(agent, live), undefined, DRAIN_LIMIT_MS) }
+  let stop: () => Promise<unknown>
+  if ('listDescendants' in subagents) {
+    const descendants = await subagents.listDescendants(agent.id)
+    if (descendants.some(child => child.kind === 'diagnostic')) throw new Error('Cannot safely stop subagents: descendant catalog is unavailable or unsupported')
+    const live = descendants.filter(child => child.mode === 'external' || ctx.agents.get(child.id as SessionId))
+    if (!live.length) return
+    stop = async () => {
+      // drainDescendants permanently closes this root's admission. Interrupt instead:
+      // handoff and ticket pause must allow this same Worker to delegate again later.
+      const failures: unknown[] = []
+      for (const child of live) {
+        try { subagents.interrupt(child.id, { kind: 'ancestor', agent }) }
+        catch (error) { failures.push(error) }
+      }
+      await Promise.all(live.map(child => ctx.agents.get(child.id as SessionId)?.whenIdle()))
+      // External interruption aborts its backend through DSH; it has no local Agent to join.
+      if (failures.length) throw new AggregateError(failures, 'Interrupting subagents failed')
+    }
+  } else {
+    const live = (await subagents.listChildren(agent.id)).filter(child => child.mode === 'external' || ctx.agents.get(child.id as SessionId)).map(child => child.id)
+    if (!live.length) return
+    stop = () => subagents.drainChildren(agent, live)
+  }
+  try { await until(stop(), undefined, DRAIN_LIMIT_MS) }
   finally {
     if (agent.status !== 'idle') cancelled.add(agent)
     agent.cancel({ kind: 'user' }, { keepInbox })

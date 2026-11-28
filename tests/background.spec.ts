@@ -75,3 +75,53 @@ it('gives up a release of subagents that does not end within 10 seconds, and can
   } finally { vi.useRealTimers() }
   expect(agent.cancel).toHaveBeenCalledWith({ kind: 'user' }, { keepInbox: false })
 })
+
+it('joins rc.5 tree work without the removed waitForChildren API', async () => {
+  const { ctx, agent, subagents } = setup(async () => false)
+  const current = subagents as unknown as Record<string, unknown>
+  delete current.waitForChildren
+  const wait = vi.fn(async () => false)
+  current.waitForTreeWork = wait
+  expect(await untilQuiet(ctx, agent, new AbortController().signal)).toBe(true)
+  expect(wait).toHaveBeenCalledWith(agent)
+})
+
+it('interrupts rc.5 descendants without permanently draining the reusable worker root', async () => {
+  const { ctx, agent, subagents } = setup(async () => false)
+  const current = subagents as unknown as Record<string, unknown>
+  delete current.listChildren; delete current.drainChildren
+  const interrupt = vi.fn(), drain = vi.fn()
+  Object.assign(current, {
+    listDescendants: async () => [{ kind: 'child', id: 'child-1' }, { kind: 'child', id: 'external-1', mode: 'external' }],
+    interrupt, drainDescendants: drain,
+  })
+  await stopSubagents(ctx, agent, true)
+  expect(interrupt).toHaveBeenCalledWith('child-1', { kind: 'ancestor', agent })
+  expect(interrupt).toHaveBeenCalledWith('external-1', { kind: 'ancestor', agent })
+  expect(drain).not.toHaveBeenCalled()
+  expect(agent.cancel).toHaveBeenCalledWith({ kind: 'user' }, { keepInbox: true })
+})
+
+it('keeps waiting for rc.5 children until host cancellation', async () => {
+  const { ctx, agent, subagents } = setup(async () => false)
+  const current = subagents as unknown as Record<string, unknown>
+  delete current.waitForChildren
+  current.waitForTreeWork = () => new Promise(() => {})
+  const controller = new AbortController()
+  const quiet = untilQuiet(ctx, agent, controller.signal)
+  controller.abort()
+  expect(await quiet).toBe(false)
+})
+
+it('does not cancel an rc.5 worker with no live descendants', async () => {
+  const { ctx, agent, subagents } = setup(async () => false)
+  Object.assign(subagents, { listDescendants: async () => [], interrupt: vi.fn() })
+  await stopSubagents(ctx, agent)
+  expect(agent.cancel).not.toHaveBeenCalled()
+})
+
+it('reports unreadable rc.5 descendant catalogs instead of claiming cleanup succeeded', async () => {
+  const { ctx, agent, subagents } = setup(async () => false)
+  Object.assign(subagents, { listDescendants: async () => [{ kind: 'diagnostic', id: 'broken' }], interrupt: vi.fn() })
+  await expect(stopSubagents(ctx, agent)).rejects.toThrow('descendant catalog')
+})
