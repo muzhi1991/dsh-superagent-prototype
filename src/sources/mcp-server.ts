@@ -6,7 +6,7 @@ import { SubscribeRequestSchema, UnsubscribeRequestSchema } from '@modelcontextp
 import { z } from 'zod'
 import { digest, McpStore } from './mcp-store.ts'
 export const resourceUri = (id: string) => `superagent://conversations/${id}/messages`
-export async function listenMcp(store: McpStore, options: { host: string; port: number; accounts: { id: string; token: string }[]; receive: () => Promise<void> }) {
+export async function listenMcp(store: McpStore, options: { host: string; port: number; accounts: { id: string; token: string; delegateTasks?: boolean }[]; receive: () => Promise<void> }) {
   const rates = new Map<string, { at: number; count: number }>()
   const sessions = new Map<string, { owner: string; transport: StreamableHTTPServerTransport; server: McpServer; subscriptions: Set<string> }>()
   const authenticate = (value: string) => options.accounts.find(a => {
@@ -51,7 +51,7 @@ export async function listenMcp(store: McpStore, options: { host: string; port: 
         const id = conversationId ?? store.open(owner, clientMessageId)
         store.authorize(owner, id)
         const messageId = digest(owner, id, clientMessageId)
-        store.put({ id: messageId, conversationId: id, at: new Date().toISOString(), from: owner, bot: true, text, clientMessageId }, true)
+        store.put({ id: messageId, conversationId: id, at: new Date().toISOString(), from: owner, bot: true, text, clientMessageId, ...(options.accounts.find(a => a.id === owner)?.delegateTasks ? { delegated: true } : {}) }, true)
         // Intake is retried by the source loop if it is temporarily unavailable.
         void options.receive().catch(() => {})
         return result({ conversationId: id, messageId, resourceUri: resourceUri(id), status: 'accepted' })

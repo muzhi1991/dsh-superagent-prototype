@@ -30,6 +30,8 @@ export interface Trigger {
   human: boolean
   /** Source-declared conversational agent message; permits an answer, never human approval. */
   replyable?: boolean
+  /** Trusted source credential may relay explicit work authorization, not human approvals. */
+  delegated?: boolean
   /** Source-declared: the sender addressed the agent, by mentioning it or in a direct message to it. */
   addressed?: 'mention' | 'direct'
   at: string

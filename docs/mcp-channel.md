@@ -31,3 +31,9 @@
 历史存于 stateDir/mcp-messages.sqlite，当前不自动清理，游标一直有效。accepted 消息有持久化 pending 标志，受理失败会重试；受理成功但落标前崩溃，由现有 Engine 按相同 Trigger ID 去重。回复按 outbox ID 幂等保存。transport session 不持久化，重启后客户端重新 initialize。
 
 首期仅文本，不新增 Task API、不自动创建 Issue/PR、不改变人工审批。已完成协议/存储测试；真实模型与部署须在目标 profile 联调。
+
+## 受信任任务代理
+
+凭据中可设置 `delegateTasks: true`，并在策略 MCP 来源的 `allowed` 列表中加入该主体 ID。两项同时配置后，它转发的明确任务按显式授权处理，不再仅作为推断候选。此配置仅由服务端读取，发送工具不接受权限字段。
+
+消息仍保持 `human=false`，并标注 `delegated=true`、`replyable=true`：可交办任务、接收普通回答，但不能冒充人工批准。撤销时从 allowed 列表移除主体，并关闭凭据 delegateTasks 后重载。原有人工确认、人工停止后恢复等规则不变。

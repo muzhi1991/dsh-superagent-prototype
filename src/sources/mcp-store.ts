@@ -4,7 +4,7 @@ import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import type { Trigger } from '../core/index.ts'
-export interface Message { id: string; conversationId: string; sequence: number; at: string; from: string; bot: boolean; text: string; clientMessageId?: string }
+export interface Message { id: string; conversationId: string; sequence: number; at: string; from: string; bot: boolean; text: string; clientMessageId?: string; delegated?: boolean }
 export const digest = (...parts: string[]) => createHash('sha256').update(JSON.stringify(parts)).digest('hex')
 /** Owns durable conversations, ordered messages and the retryable intake queue. */
 export class McpStore {
@@ -42,7 +42,7 @@ export class McpStore {
   delivered(id: string) { this.db.prepare('UPDATE messages SET pending=0 WHERE id=?').run(id) }
 }
 export function mcpTrigger(m: Message): Trigger {
-  return { id: m.id, source: 'mcp', threads: [{ source: 'mcp', id: m.conversationId }], actor: { source: 'mcp', id: m.from }, human: false, replyable: true,
+  return { id: m.id, source: 'mcp', threads: [{ source: 'mcp', id: m.conversationId }], actor: { source: 'mcp', id: m.from }, human: false, replyable: true, ...(m.delegated ? { delegated: true } : {}),
     addressed: 'direct', at: m.at, text: m.text, meta: { conversationId: m.conversationId },
     channel: { source: 'mcp', thread: `mcp:${m.conversationId}`, address: { conversation: m.conversationId } } }
 }

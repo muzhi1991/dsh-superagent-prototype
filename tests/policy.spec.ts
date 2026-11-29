@@ -484,3 +484,12 @@ describe('bots and events without a sender', () => {
       ['ci', { listedUnaddressed: false, unlistedAddressed: false, unlistedUnaddressed: false }]])
   })
 })
+
+it('admits a source-verified task delegate explicitly without converting it into a human', () => {
+  const t = feishu({ human: false, delegated: true })
+  expect(policy.gate(t, thread(), [])).toMatchObject({ admissible: true, strength: 'explicit' })
+  expect(t.human).toBe(false)
+  expect(policy.gate({ ...t, delegated: false }, thread(), [])).toMatchObject({ admissible: false })
+  const revoked = setup(SettingsSchema.parse({ ...base, policy: { ...base.policy, sources: { feishu: { allowed: [] } } } })).policy
+  expect(revoked.gate(t, thread(), [])).not.toMatchObject({ strength: 'explicit' })
+})
