@@ -1275,6 +1275,14 @@ describe('gaps', () => {
     h.engine.stopTicket(ticketId)
     expect(() => h.engine.retryTicket(ticketId)).toThrow(new UserError('notRetryable'))
   })
+  it('answers conversational agents without marking them human; ordinary bots remain non-answerable', () => {
+    const h = harness()
+    h.engine.receive(trigger('mcp-question', { human: false, replyable: true }))
+    expect(h.engine.reply({ purpose: 'answer', triggerId: 'mcp-question', text: 'Connected' })).toMatchObject({ reused: false })
+    expect(h.repo.triggers.get('mcp-question')!.human).toBe(false)
+    h.engine.receive(trigger('ordinary-bot', { human: false }))
+    expect(() => h.engine.reply({ purpose: 'answer', triggerId: 'ordinary-bot', text: 'Connected' })).toThrow(new UserError('notQuestion'))
+  })
   it('answers a question once, sends a result only for finished work, and the same result once', () => {
     const h = harness()
     const ticketId = accepted(h).ticketId!

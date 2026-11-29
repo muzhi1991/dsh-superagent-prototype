@@ -42,7 +42,7 @@ export class McpStore {
   delivered(id: string) { this.db.prepare('UPDATE messages SET pending=0 WHERE id=?').run(id) }
 }
 export function mcpTrigger(m: Message): Trigger {
-  return { id: m.id, source: 'mcp', threads: [{ source: 'mcp', id: m.conversationId }], actor: { source: 'mcp', id: m.from }, human: false,
+  return { id: m.id, source: 'mcp', threads: [{ source: 'mcp', id: m.conversationId }], actor: { source: 'mcp', id: m.from }, human: false, replyable: true,
     addressed: 'direct', at: m.at, text: m.text, meta: { conversationId: m.conversationId },
     channel: { source: 'mcp', thread: `mcp:${m.conversationId}`, address: { conversation: m.conversationId } } }
 }
