@@ -41,3 +41,5 @@ Read the numbered documents in order; each builds only on the ones before it.
 ## License
 
 [MIT](LICENSE)
+
+Optional MCP messaging source: see [MCP channel setup](docs/mcp-channel.md) for authenticated messages, durable replies and resource subscriptions.

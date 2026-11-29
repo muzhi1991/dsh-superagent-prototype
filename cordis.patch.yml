@@ -12,6 +12,9 @@
     - id: dsh-superagent-wecom
       name: dsh-superagent/wecom-watch
       disabled: true
+    - id: dsh-superagent-mcp
+      name: dsh-superagent/mcp-watch
+      disabled: true
     # Optional Feishu Source; requires configuring a bot CLI after enabling.
     - id: dsh-superagent-feishu
       name: dsh-superagent/feishu-watch

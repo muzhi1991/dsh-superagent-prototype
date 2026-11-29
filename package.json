@@ -19,7 +19,8 @@
     "./package.json": "./package.json",
     "./locale/*.json": "./locale/*.json",
     "./forgejo-watch": "./lib/forgejo-watch.js",
-    "./wecom-watch": "./lib/wecom-watch.js"
+    "./wecom-watch": "./lib/wecom-watch.js",
+    "./mcp-watch": "./lib/mcp-watch.js"
   },
   "files": [
     "lib",
@@ -31,7 +32,8 @@
     "scripts/forgejo-credential.mjs",
     "scripts/paseo-agent.mjs",
     "docs/paseo-delegation.md",
-    "scripts/paseo-profile.mjs"
+    "scripts/paseo-profile.mjs",
+    "docs/mcp-channel.md"
   ],
   "dsh": {
     "bundle": {

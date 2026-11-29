@@ -407,6 +407,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 
 `src/sources/github.ts` and `src/sources/feishu.ts` are also the entries of the two Source plugins, built by `tsdown.config.ts` and exported in `package.json` as `./github-watch` and `./feishu-watch`. The bundle's `cordis.patch.yml` inserts the three plugins, with Feishu disabled.
 
+| `src/sources/mcp.ts`, `mcp-server.ts`, `mcp-store.ts` | MCP source lifecycle, authenticated HTTP resource subscriptions and durable messages |
+
 ## Tests
 
 | Test | Covers |
@@ -417,6 +419,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/policy.spec.ts` | Source scope, the gate, the admission table, Mandate revalidation, the Policy version, settings migrations and assessment outcomes |
 | `tests/registry.spec.ts` | `SourceRegistry`: instances, validation, Policy parts, Channels and Thread context |
 | `tests/forgejo-review.spec.ts` | Forgejo review replies, pagination, code sides, multi-line ranges and CI fields |
+| `tests/mcp.spec.ts` | MCP protocol isolation, notification delivery, deduplication and persistence |
+| `tests/paseo-profile.spec.ts` | Paseo profile configuration |
 | `tests/wecom-history.spec.ts` | Durable conversation isolation, history pagination, attachment storage and failures |
 | `tests/forgejo-wecom.spec.ts` | Forgejo API boundaries and WeCom delivered-message semantics |
 | `tests/sources.spec.ts` | The Feishu and GitHub Sources on a `SourceContext`: translation, polls and read positions, the pull request rules, health |
