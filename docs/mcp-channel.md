@@ -36,3 +36,17 @@
 设置页打开“允许转交授权任务”（`delegateTasks: true`），并在策略 MCP 来源的 `allowed` 列表中加入该主体 ID。两项同时配置后，它转发的明确任务按显式授权处理，不再仅作为推断候选。此配置仅由服务端读取，发送工具不接受权限字段。
 
 消息仍保持 `human=false`，并标注 `delegated=true`、`replyable=true`：可交办任务、接收普通回答，但不能冒充人工批准。撤销时从 allowed 列表移除主体，并关闭该客户端的任务委托后保存。原有人工确认、人工停止后恢复等规则不变。
+
+## Claude Channel 事件扩展
+
+初始化同时声明 `capabilities.experimental["claude/channel"]={}`，保留 tools/resources。客户端用相同 Bearer 身份及 `Mcp-Session-Id` 打开独立 GET SSE；异步回复通过 `notifications/claude/channel` 发送，`params.content` 为文本，`params.meta` 包含字符串 conversation_id、message_id、resource_uri。无需 resources/subscribe。此处在 Streamable HTTP 上复用事件格式，不声称原生 Claude Code 的 stdio Channel 安装机制支持 HTTP。
+
+一次成功 message_send 将业务会话认领给当前 MCP transport session；在该 session 存活时，另一 session 不能认领同一 conversation。不同客户端首次发送应使用不同 clientMessageId。同一主体的历史读取权限不变，通知不会按 token 广播。session DELETE/关闭后释放认领；已断开且尚未释放的 session 不会自动转交给其他连接。无在线收件人时回复仍落盘，通过 read_messages 补读，不承诺 Channel 通知离线重放。
+
+隔离联调（不改在线 profile，不调用模型、不产生业务任务）：
+
+```sh
+node scripts/mcp-channel-smoke.ts
+```
+
+默认地址 http://127.0.0.1:3085/mcp，凭据自动写入 `.artifacts/mcp-channel-test/credentials.json`（0600），勿提交或贴出 Token。使用同一生产 MCP 服务端实现，fixture 在 message_send 返回后异步回声：text 以 `slow:` 开头延迟 5 秒，其他延迟 0.5 秒。两个连接分别发送 slow:A 和 fast:B，可以验证反序回复。此 fixture 验证生产传输与路由，不能替代真实 Router/LLM 测试。Ctrl-C 关闭。

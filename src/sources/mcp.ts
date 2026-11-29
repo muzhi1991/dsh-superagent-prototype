@@ -26,7 +26,7 @@ export function apply(ctx: Context) {
       if (!store) throw new Error('MCP storage unavailable')
       const id = m.channel.address.conversation!
       store.put({ id: `out:${m.id}`, conversationId: id, at: new Date().toISOString(), from: 'superagent', bot: true, text: m.text })
-      await listener?.notify(id); return 'sent'
+      await listener?.notify(id, { id: `out:${m.id}`, text: m.text }); return 'sent'
     } },
     threadContext: { messageId: t => t.id, read: async (_commands, trigger, _part, cursor) => {
       if (!store) throw new Error('MCP storage unavailable')

@@ -7,6 +7,7 @@ import { z } from 'zod'
 import { digest, McpStore } from './mcp-store.ts'
 export const resourceUri = (id: string) => `superagent://conversations/${id}/messages`
 export async function listenMcp(store: McpStore, options: { host: string; port: number; accounts: { id: string; token: string; delegateTasks?: boolean }[]; receive: () => Promise<void> }) {
+  const recipients = new Map<string, StreamableHTTPServerTransport>()
   const rates = new Map<string, { at: number; count: number }>()
   const sessions = new Map<string, { owner: string; transport: StreamableHTTPServerTransport; server: McpServer; subscriptions: Set<string> }>()
   const authenticate = (value: string) => options.accounts.find(a => {
@@ -42,7 +43,7 @@ export async function listenMcp(store: McpStore, options: { host: string; port: 
       }
       if (req.method !== 'POST') { res.writeHead(400).end(); return }
       if (sessions.size >= 100) { res.writeHead(429).end(); return }
-      const server = new McpServer({ name: 'dsh-superagent-channel', version: '1.0.0' }, { capabilities: { resources: { subscribe: true } } })
+      const server = new McpServer({ name: 'dsh-superagent-channel', version: '1.0.0' }, { capabilities: { resources: { subscribe: true }, experimental: { 'claude/channel': {} } }, instructions: 'Send requests with message_send. Asynchronous replies arrive as notifications/claude/channel on this authenticated connection. meta.conversation_id identifies the conversation; use it as conversationId for follow-ups. Reuse clientMessageId only for retries. Do not automatically acknowledge replies.' })
       const subscriptions = new Set<string>()
       const result = (value: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(value) }] })
       server.registerTool('message_send', { description: 'Send a message to Superagent. Returns durable acceptance, not a completed task. Reuse clientMessageId on retries.', inputSchema: {
@@ -50,8 +51,11 @@ export async function listenMcp(store: McpStore, options: { host: string; port: 
       } }, async ({ conversationId, clientMessageId, text }) => {
         const id = conversationId ?? store.open(owner, clientMessageId)
         store.authorize(owner, id)
+        const recipient = recipients.get(id)
+        if (recipient && recipient !== transport) throw new Error('Conversation belongs to another live MCP session')
         const messageId = digest(owner, id, clientMessageId)
         store.put({ id: messageId, conversationId: id, at: new Date().toISOString(), from: owner, bot: true, text, clientMessageId, ...(options.accounts.find(a => a.id === owner)?.delegateTasks ? { delegated: true } : {}) }, true)
+        recipients.set(id, transport)
         // Intake is retried by the source loop if it is temporarily unavailable.
         void options.receive().catch(() => {})
         return result({ conversationId: id, messageId, resourceUri: resourceUri(id), status: 'accepted' })
@@ -68,7 +72,7 @@ export async function listenMcp(store: McpStore, options: { host: string; port: 
       server.server.setRequestHandler(UnsubscribeRequestSchema, async ({ params }) => { subscriptions.delete(params.uri); return {} })
       const transport: StreamableHTTPServerTransport = new StreamableHTTPServerTransport({ sessionIdGenerator: randomUUID, onsessioninitialized: id => { sessions.set(id, { owner, transport, server, subscriptions }) } })
       await server.connect(transport)
-      transport.onclose = () => { if (transport.sessionId) sessions.delete(transport.sessionId) }
+      transport.onclose = () => { if (transport.sessionId) sessions.delete(transport.sessionId); for (const [id, target] of recipients) if (target === transport) recipients.delete(id) }
       await transport.handleRequest(req, res, body)
       if (!transport.sessionId) await server.close()
     } catch { if (!res.headersSent) res.writeHead(400).end('Invalid MCP request'); else res.end() }
@@ -76,7 +80,17 @@ export async function listenMcp(store: McpStore, options: { host: string; port: 
   await new Promise<void>((resolve, reject) => { http.once('error', reject); http.listen(options.port, options.host, resolve) })
   return {
     address: http.address(),
-    async notify(id: string) { const uri = resourceUri(id); await Promise.allSettled([...sessions.values()].filter(s => s.subscriptions.has(uri)).map(s => s.server.server.sendResourceUpdated({ uri }))) },
+    async notify(id: string, message?: { id: string; text: string }) {
+      const uri = resourceUri(id), recipient = recipients.get(id)
+      const notifications = [...sessions.values()].filter(s => s.subscriptions.has(uri)).map(s => s.server.server.sendResourceUpdated({ uri }))
+      if (message && recipient?.sessionId) {
+        const session = sessions.get(recipient.sessionId)
+        if (session) notifications.push(session.server.server.notification({ method: 'notifications/claude/channel', params: {
+          content: message.text, meta: { conversation_id: id, message_id: message.id, resource_uri: uri },
+        } }))
+      }
+      await Promise.allSettled(notifications)
+    },
     async close() { await Promise.allSettled([...sessions.values()].map(s => s.server.close())); http.closeAllConnections(); await new Promise<void>((resolve, reject) => http.close(e => e ? reject(e) : resolve())) },
   }
 }
