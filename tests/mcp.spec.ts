@@ -46,3 +46,13 @@ test('MCP HTTP send, isolated resources, subscription, deduplication and restart
     expect((await fetch(url)).status).toBe(401)
   } finally { await Promise.all(clients.map(c => c.close())); await server.close(); store.close(); rmSync(dir, { recursive: true, force: true }) }
 }, 15000)
+
+test('settings credentials validate token strength and unique identities', async () => {
+  const { McpConfig } = await import('../src/sources/mcp.ts')
+  const account = { id: 'client', token: 'a'.repeat(64), delegateTasks: true }
+  expect(McpConfig.parse({ accounts: [account] }).accounts).toEqual([account])
+  expect(McpConfig.parse({ accounts: [] }).accounts).toEqual([])
+  expect(() => McpConfig.parse({ accounts: [{ ...account, token: 'short' }] })).toThrow()
+  expect(() => McpConfig.parse({ accounts: [account, { ...account, token: 'b'.repeat(64) }] })).toThrow()
+  expect(() => McpConfig.parse({ accounts: [account, { ...account, id: 'other' }] })).toThrow()
+})

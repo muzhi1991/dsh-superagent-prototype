@@ -4,19 +4,18 @@
 
 ## 配置
 
-启用 bundle 的 `dsh-superagent-mcp` 插件，在来源设置启用 MCP，填写 host（默认 127.0.0.1）、port（默认 3084）和 credentialsFile。
+启用 bundle 的 `dsh-superagent-mcp` 插件，在来源设置启用 MCP，填写监听地址（默认 127.0.0.1）和端口（默认 3084）。
 
-凭据文件使用绝对路径、权限 0600，格式：
+客户端凭据直接在来源设置页管理，不需要创建配置文件：
 
-```json
-[{"id":"my-agent","token":"replace-with-at-least-32-random-characters"}]
-```
+1. 点击“添加客户端”，填写唯一身份；界面自动生成安全随机 Token，也可粘贴已有 Token（32–256 个字母、数字、下划线或连字符）。
+2. 如需代表用户交办任务，打开“允许转交授权任务”，并在策略的受信任任务代理名单中添加该身份；普通外部 Agent 加入机器人名单。
+3. 点击保存。显示/隐藏 Token 可用于复制客户端配置；生成、添加、删除均在保存后生效。
+4. 删除、更换 Token 或修改凭据会重建 MCP 监听，旧连接断开，客户端用有效 Token 重新连接。现有会话按身份归属，不因 Token 轮换丢失。
 
-在策略的 MCP 来源“允许的外部 Agent”中添加 `my-agent`，并启用现有推断受理模式。MCP 消息属于机器人候选，不能授予人工批准权限；是否建立任务由原有策略决定。若配置成忽略机器人或关闭推断，消息仍会保存但不会开工。
+地址 `http://<host>:<port>/mcp`，请求头 `Authorization: Bearer <token>`。Token 独立于 DSH Web 登录凭据。来源配置保存于现有状态数据库；管理页可查看 Token，模型的 settings/source:mcp 读取隐藏 Token，模型不能修改此来源配置。MCP 凭据草稿不写入浏览器 sessionStorage。
 
-连接地址 `http://<host>:<port>/mcp`，每个请求携带 `Authorization: Bearer <token>`。该入口是独立监听端口，不复用 DSH Web 登录 token。局域网监听需设置实际地址；跨不可信网络使用 HTTPS 代理。带 Origin 的浏览器请求被拒绝。
-
-修改账号或 token 后重载来源插件以重新读取凭据。来源配置变化自动重建监听。每主体每分钟最多 120 次 HTTP 请求，最多 100 个活跃 MCP transport session；客户端结束时应 DELETE session。
+每主体每分钟最多 120 次 HTTP 请求，最多 100 个活跃 MCP session；客户端结束时应 DELETE session。带 Origin 的浏览器请求拒绝。局域网监听设置实际地址，跨不可信网络使用 HTTPS 代理。
 
 ## 使用
 
@@ -34,6 +33,6 @@
 
 ## 受信任任务代理
 
-凭据中可设置 `delegateTasks: true`，并在策略 MCP 来源的 `allowed` 列表中加入该主体 ID。两项同时配置后，它转发的明确任务按显式授权处理，不再仅作为推断候选。此配置仅由服务端读取，发送工具不接受权限字段。
+设置页打开“允许转交授权任务”（`delegateTasks: true`），并在策略 MCP 来源的 `allowed` 列表中加入该主体 ID。两项同时配置后，它转发的明确任务按显式授权处理，不再仅作为推断候选。此配置仅由服务端读取，发送工具不接受权限字段。
 
-消息仍保持 `human=false`，并标注 `delegated=true`、`replyable=true`：可交办任务、接收普通回答，但不能冒充人工批准。撤销时从 allowed 列表移除主体，并关闭凭据 delegateTasks 后重载。原有人工确认、人工停止后恢复等规则不变。
+消息仍保持 `human=false`，并标注 `delegated=true`、`replyable=true`：可交办任务、接收普通回答，但不能冒充人工批准。撤销时从 allowed 列表移除主体，并关闭该客户端的任务委托后保存。原有人工确认、人工停止后恢复等规则不变。

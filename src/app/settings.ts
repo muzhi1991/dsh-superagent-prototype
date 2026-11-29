@@ -134,7 +134,8 @@ export class Settings {
     const value = block === 'pause' ? { paused: settings.paused } : block === 'policy' || block === 'eval' || block === 'executor' ? settings[block]
       : instance ? { enabled: instance.enabled, config: instance.config } : undefined
     if (value === undefined) throw new UserError('unknownBlock', { block })
-    return { block, revision: store.blockRevision(block as SettingsSave), value }
+    const safe = block === 'source:mcp' && instance ? { enabled: instance.enabled, config: { ...instance.config, accounts: (instance.config.accounts as { id: string; delegateTasks: boolean }[] ?? []).map(a => ({ id: a.id, delegateTasks: a.delegateTasks, token: '[redacted]' })) } } : value
+    return { block, revision: store.blockRevision(block as SettingsSave), value: safe }
   }
   /**
    * Validates and saves one settings block against its `revision`; a no-op save records no new revision, a changed policy
@@ -149,6 +150,7 @@ export class Settings {
     const { store, sources, engine, sessions } = this.host
     const stale = () => revision !== store.blockRevision(block)
     if (stale()) throw new SettingsConflict('Settings changed. Reload before saving.')
+    if (block === 'source:mcp' && origin !== 'panel') throw new UserError('panelOnlyAccounts')
     const id = block.startsWith('source:') ? block.slice(7) : block
     const kind = block.startsWith('source:') ? 'source' : block
     if (!(kind in BLOCKS)) throw new UserError('unknownBlock', { block })

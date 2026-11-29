@@ -1,12 +1,12 @@
 import type { Context } from '@deepseek-ai/cordis'
-import { readFile, stat } from 'node:fs/promises'
 import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
 import { sourceContext } from './host.ts'
 import type { SourceKind } from './kind.ts'
 import { McpStore, mcpTrigger } from './mcp-store.ts'
 import { listenMcp } from './mcp-server.ts'
-export const McpConfig = z.object({ host: z.string().default('127.0.0.1'), port: z.number().int().min(1024).max(65535).default(3084), credentialsFile: z.string().refine(s => !s || s.startsWith('/')).default('') }).strict()
+export const McpAccounts = z.array(z.object({ id: z.string().trim().min(1).max(128), token: z.string().min(32).max(256).regex(/^[A-Za-z0-9_-]+$/), delegateTasks: z.boolean().default(false) }).strict()).max(100).refine(a => new Set(a.map(x => x.id)).size === a.length && new Set(a.map(x => x.token)).size === a.length, 'Account IDs and tokens must be unique')
+export const McpConfig = z.object({ host: z.string().default('127.0.0.1'), port: z.number().int().min(1024).max(65535).default(3084), accounts: McpAccounts.default([]), credentialsFile: z.string().optional() }).strict()
 export const name = 'dsh-superagent-mcp'
 export const inject = ['orchestrator']
 export function apply(ctx: Context) {
@@ -20,7 +20,7 @@ export function apply(ctx: Context) {
     schema: McpConfig, health: ['mcp'], fields: [
       { key: 'host', type: 'text', label: { zh: '监听地址', en: 'Listen address' } },
       { key: 'port', type: 'number', min: 1024, max: 65535, label: { zh: '端口', en: 'Port' } },
-      { key: 'credentialsFile', type: 'text', label: { zh: '私有凭据文件', en: 'Private credentials file' } },
+      { key: 'accounts', type: 'credentials', label: { zh: '客户端凭据', en: 'Client credentials' } },
     ],
     channel: { link: () => ({ url: '', label: { zh: 'MCP', en: 'MCP' } }), send: async (_host, m) => {
       if (!store) throw new Error('MCP storage unavailable')
@@ -51,17 +51,14 @@ export function apply(ctx: Context) {
         try {
           if (next !== signature) {
             await listener?.close(); listener = undefined
-            if (config?.credentialsFile) {
-              if ((await stat(config.credentialsFile)).mode & 0o077) throw new Error('Credentials file must be private')
-              const accounts = z.array(z.object({ id: z.string().min(1), token: z.string().min(32), delegateTasks: z.boolean().default(false) }).strict()).min(1).parse(JSON.parse(await readFile(config.credentialsFile, 'utf8')))
-              if (new Set(accounts.map(a => a.id)).size !== accounts.length || new Set(accounts.map(a => a.token)).size !== accounts.length) throw new Error('Duplicate account')
-              listener = await listenMcp(store, { ...config, accounts, receive: drain })
+            if (config?.accounts.length) {
+              listener = await listenMcp(store, { ...config, accounts: config.accounts, receive: drain })
             }
             signature = next
           }
           await drain()
-          source.report('mcp', { state: listener ? 'ready' : 'paused', detail: listener ? 'MCP connected; durable resource subscriptions available' : 'Configure and enable MCP credentials' })
-        } catch { source.report('mcp', { state: 'error', detail: 'MCP failed; check private credentials, listen address and intake' }) }
+          source.report('mcp', { state: listener ? 'ready' : 'paused', detail: listener ? 'MCP connected; durable resource subscriptions available' : 'Add a client token in MCP settings' })
+        } catch { source.report('mcp', { state: 'error', detail: 'MCP failed; check client tokens, listen address and intake' }) }
         await delay(2000, undefined, { signal: abort.signal }).catch(() => {})
       }
     }

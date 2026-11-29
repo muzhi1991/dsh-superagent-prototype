@@ -34,7 +34,7 @@ export function useBlockDraft<V>(block: string, saved: V, revision: number, toVa
   const { t, call, notify } = usePanel()
   const { state } = usePanelData()
   const { reload } = useSettings()
-  return useDraft({ key: `dsh-superagent/draft/${state?.masterId ?? ''}/${block}`, saved, revision, reload, save: async (value, from) => {
+  return useDraft({ key: block === 'source:mcp' ? undefined : `dsh-superagent/draft/${state?.masterId ?? ''}/${block}`, saved, revision, reload, save: async (value, from) => {
     const result = await call('PUT settings/:block', { block, body: { value: toValue(value), revision: from } })
     notify(t(result.restarting ? 'savedRestarting' : 'saved'))
     return result
@@ -237,6 +237,29 @@ function RowsField({ field, value, saved, onChange, labels, refreshLabels }: {
     </li>)}</ul>}
   </div>
 }
+/** Credentials stay in the settings draft until the user saves. Tokens are hidden by default. */
+export function CredentialsField({ value, onChange }: { value: unknown; onChange: (next: unknown) => void }) {
+  const { t } = usePanel()
+  const zh = t('lang').startsWith('zh')
+  const [visible, setVisible] = useState(false)
+  const rows = (value ?? []) as { id: string; token: string; delegateTasks: boolean }[]
+  const change = (index: number, patch: Partial<typeof rows[number]>) => onChange(rows.map((r, i) => i === index ? { ...r, ...patch } : r))
+  const generate = () => Array.from(crypto.getRandomValues(new Uint8Array(32)), n => n.toString(16).padStart(2, '0')).join('')
+  return <div className="dt-field">
+    <p>{zh ? '客户端凭据：保存后生效，删除或更换 Token 会断开旧连接。' : 'Client credentials: save to apply. Removing or replacing a token disconnects old sessions.'}</p>
+    <button type="button" className="dt-textlink" onClick={() => setVisible(!visible)}>{visible ? (zh ? '隐藏 Token' : 'Hide tokens') : (zh ? '显示 Token' : 'Show tokens')}</button>
+    {rows.map((row, index) => <div className="dt-card" key={index}>
+      <Field label={zh ? '客户端身份' : 'Client identity'}><Input required value={row.id} onChange={e => change(index, { id: e.target.value })} /></Field>
+      <Field label="Token"><Input required type={visible ? 'text' : 'password'} autoComplete="off" spellCheck={false} minLength={32} value={row.token} onChange={e => change(index, { token: e.target.value })} /></Field>
+      <button type="button" className="dt-textlink" onClick={() => change(index, { token: generate() })}>{zh ? '生成新 Token' : 'Generate token'}</button>
+      <Switch checked={row.delegateTasks} onChange={delegateTasks => change(index, { delegateTasks })} label={zh ? '允许转交授权任务' : 'Delegate authorized tasks'} />
+      <p className="dt-hint">{zh ? '任务委托还需在策略的受信任任务代理名单中添加此身份；不授予人工批准权限。' : 'Also allow this identity in the trusted task delegates policy. This does not grant human approval.'}</p>
+      <button type="button" className="dt-textlink" onClick={() => onChange(rows.filter((_, i) => i !== index))}>{zh ? '删除' : 'Delete'}</button>
+    </div>)}
+    <button type="button" className="dt-textlink" onClick={() => onChange([...rows, { id: '', token: generate(), delegateTasks: false }])}>{zh ? '添加客户端' : 'Add client'}</button>
+  </div>
+}
+
 export function SourceField({ field, value, saved, fact, onChange, labels, refreshLabels }: {
   field: FieldSpec; value: unknown; saved: unknown; fact: Localized | string | undefined; onChange: (next: unknown) => void
   labels: Record<string, string>
@@ -245,6 +268,7 @@ export function SourceField({ field, value, saved, fact, onChange, labels, refre
   const { t, navigate } = usePanel()
   const label = localized(t, field.label), hint = localized(t, field.hint)
   switch (field.type) {
+    case 'credentials': return <CredentialsField value={value} onChange={onChange} />
     case 'switch': return <SwitchRow label={label} hint={hint} checked={value === true} onChange={onChange} />
     case 'select': return <Field label={label} hint={hint}>
       <SegmentedControl className="dt-segmented dt-field-segmented" label={label} value={String(value ?? field.options[0]!.value)}

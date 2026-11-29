@@ -14,6 +14,7 @@ interface FieldBase { key: string; label: Localized; hint?: Localized; advanced?
  * resolved source labels, and `fact` displays a read-only value from `facts`.
  */
 export type FieldSpec =
+  | FieldBase & { type: 'credentials' }
   | FieldBase & { type: 'switch' }
   | FieldBase & { type: 'select'; options: { value: string; label: Localized }[] }
   | FieldBase & { type: 'number'; min: number; max: number }

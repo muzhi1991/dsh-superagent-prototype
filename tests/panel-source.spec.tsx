@@ -284,3 +284,24 @@ it('reads the settings again as soon as dsh-superagent answers after a save rest
   expect(field('智能体的 GitHub CLI').matches(':disabled')).toBe(false)
   expect(field<HTMLInputElement>('智能体的 GitHub CLI').value).toBe('/opt/bin/gh-agent')
 })
+
+it('manages client tokens with generation, hidden display and deletion', async () => {
+  const { feishuKind } = await import('../src/sources/feishu.ts')
+  const original = feishuKind.fields
+  feishuKind.fields = [...original, { key: 'accounts', type: 'credentials', label: { zh: '客户端凭据', en: 'Credentials' } }]
+  onTestFinished(() => { feishuKind.fields = original })
+  await mount()
+  await click(zh['tab.source'])
+  await click(find(zh['tab.settings'], '.dt-status-head button'))
+  await click('添加客户端')
+  const input = document.querySelector<HTMLInputElement>('input[type="password"]')!
+  expect(input.value).toMatch(/^[a-f0-9]{64}$/)
+  const first = input.value
+  await click('生成新 Token')
+  expect(input.value).not.toBe(first)
+  await click('显示 Token')
+  expect(input.type).toBe('text')
+  const remove = input.closest('.dt-card')!.querySelectorAll('button')
+  await click([...remove].find(b => b.textContent === '删除')!)
+  expect(document.body.contains(input)).toBe(false)
+})
