@@ -106,12 +106,24 @@ describe('git-snapshot ownership & admission', () => {
     expect(inspected.probe.blockers).toContain('nested_git_repo')
     rmSync(nested, { recursive: true, force: true })
 
-    // In-progress merge marker
+    // In-progress merge & rebase markers
     const wtGitDir = git(wt, ['rev-parse', '--git-dir'])
-    writeFileSync(join(wtGitDir, 'MERGE_HEAD'), git(wt, ['rev-parse', 'HEAD']) + '\n')
+    const headSha = git(wt, ['rev-parse', 'HEAD'])
+    writeFileSync(join(wtGitDir, 'MERGE_HEAD'), headSha + '\n')
     inspected = await inspectWorktree(wt, f.workRoot)
     expect(inspected.probe.blockers).toContain('git_operation_in_progress')
     unlinkSync(join(wtGitDir, 'MERGE_HEAD'))
+
+    // Stale REBASE_HEAD left behind after `rebase (finish)` must NOT false-positive,
+    // while an actual `rebase-merge` directory MUST still block.
+    writeFileSync(join(wtGitDir, 'REBASE_HEAD'), headSha + '\n')
+    inspected = await inspectWorktree(wt, f.workRoot)
+    expect(inspected.probe.blockers).not.toContain('git_operation_in_progress')
+    mkdirSync(join(wtGitDir, 'rebase-merge'))
+    inspected = await inspectWorktree(wt, f.workRoot)
+    expect(inspected.probe.blockers).toContain('git_operation_in_progress')
+    rmSync(join(wtGitDir, 'rebase-merge'), { recursive: true, force: true })
+    unlinkSync(join(wtGitDir, 'REBASE_HEAD'))
 
     // Size limit blocker
     writeFileSync(join(wt, 'big.bin'), Buffer.alloc(4096, 1))

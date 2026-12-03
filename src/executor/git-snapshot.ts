@@ -18,7 +18,8 @@ export const DEFAULT_MAX_SNAPSHOT_BYTES = 50 * 1024 * 1024
 const GIT_TIMEOUT_MS = 60_000
 const GIT_FETCH_TIMEOUT_MS = 120_000
 const ZERO_OID = '0'.repeat(40)
-const IN_PROGRESS_MARKERS = ['MERGE_HEAD', 'REBASE_HEAD', 'rebase-merge', 'rebase-apply', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG']
+// Match Git's `wt_status_get_state()` markers: do NOT include `REBASE_HEAD`, which Git leaves behind after `rebase (finish)`.
+const IN_PROGRESS_MARKERS = ['MERGE_HEAD', 'rebase-merge', 'rebase-apply', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG']
 const ALLOWED_DIR_FSYNC_ERRNOS = new Set(['EINVAL', 'EBADF', 'EROFS', 'EPERM', 'EISDIR', 'ENOTSUP', 'EOPNOTSUPP'])
 
 /** Raised when a required snapshot artifact is missing, corrupted, or fails SHA-256/git-bundle verification. */
