@@ -754,6 +754,7 @@ const TEXT = {
   workspaceRefresh: ['刷新盘点', 'Refresh inventory'],
   workspaceRefreshing: ['盘点中…', 'Refreshing…'],
   workspaceLastProbed: ['上次盘点', 'Last probed'],
+  workspaceCreatedAt: ['创建于', 'Created'],
   workspaceUnprobed: ['尚未盘点；点击“刷新盘点”读取磁盘与 Git 状态。', 'Not probed yet; click "Refresh inventory" to inspect disk and Git state.'],
   'workspaceState.absent': ['未创建', 'Absent'],
   'workspaceState.present': ['磁盘就绪', 'Present'],

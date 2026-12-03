@@ -107,6 +107,7 @@ function WorkspaceMeta({ item }: { item: WorkspaceItemView }) {
       {item.snapshotBytes > 0 && <span>{formatBytes(item.snapshotBytes)}</span>}
       {item.snapshotUniqueCopy && <Tag tone="warning">{t('workspaceUniqueCopy')}</Tag>}
       {paseoTag}
+      {item.createdAt && <span>{t('workspaceCreatedAt')} <When at={item.createdAt} /></span>}
     </div>
     {item.probedAt && item.directoryExists && <Hint>{t('workspaceGitSummary', {
       branch: item.branch ?? (item.detached ? 'HEAD (detached)' : '—'),

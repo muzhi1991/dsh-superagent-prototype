@@ -681,6 +681,7 @@ export class Workspaces {
       ticketId: ticket.id,
       ticketTitle: ticket.title,
       ticketOpen: open,
+      createdAt: ticket.createdAt,
       ...(ticket.ended ? { endedOutcome: ticket.ended.outcome, endedAt: ticket.ended.at } : {}),
       ...(record?.endedObservedAt ? { endedObservedAt: record.endedObservedAt } : {}),
       directory,

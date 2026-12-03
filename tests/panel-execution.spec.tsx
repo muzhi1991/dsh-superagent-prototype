@@ -228,6 +228,7 @@ it('lazy-loads workspace inventory on Execution and lets an operator refresh, re
     ticketId: 't0',
     ticketTitle: '旧工单',
     ticketOpen: false,
+    createdAt: '2026-09-20T00:00:00Z',
     endedOutcome: 'stopped',
     state: 'present' as const,
     generation: 2,
@@ -277,6 +278,7 @@ it('lazy-loads workspace inventory on Execution and lets an operator refresh, re
   expect(text()).toContain('2.0 KB')
   expect(text()).toContain('agent/demo-t0')
   expect(text()).toContain(zh.workspacePaseoBound)
+  expect(text()).toContain(zh.workspaceCreatedAt)
   expect(text()).toContain(zh.workspacePaseoRunning)
   expect(text()).toContain(zh['workspaceBlocker.paseo_ownership_unknown'])
   expect(text()).toContain(zh['workspaceBlocker.paseo_agent_running'])
