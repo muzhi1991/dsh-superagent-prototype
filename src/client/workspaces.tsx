@@ -63,6 +63,26 @@ function WorkspaceActions({ item, onChanged }: { item: WorkspaceItemView; onChan
   </div>
 }
 
+const WORKSPACES_OPEN_KEY = 'dsh-superagent:workspaces-open'
+
+function readOpenPreference(): boolean {
+  try { return typeof sessionStorage !== 'undefined' && sessionStorage.getItem(WORKSPACES_OPEN_KEY) === '1' } catch { return false }
+}
+
+function writeOpenPreference(open: boolean): void {
+  try {
+    if (typeof sessionStorage === 'undefined') return
+    if (open) sessionStorage.setItem(WORKSPACES_OPEN_KEY, '1')
+    else sessionStorage.removeItem(WORKSPACES_OPEN_KEY)
+  } catch { /* ignore storage restrictions */ }
+}
+
+function formatBlocker(t: ReturnType<typeof usePanel>['t'], code: string): string {
+  const key = `workspaceBlocker.${code}`
+  const text = (t as (k: string) => string)(key)
+  return text === key ? code : text
+}
+
 function WorkspaceMeta({ item }: { item: WorkspaceItemView }) {
   const { t } = usePanel()
   const paseoTag = item.paseo?.bound
@@ -70,8 +90,15 @@ function WorkspaceMeta({ item }: { item: WorkspaceItemView }) {
       ? <Tag tone="warning">{t('workspacePaseoAdopted')}</Tag>
       : item.paseo.archived
         ? <Tag tone="neutral">{t('workspacePaseoArchived')}</Tag>
-        : <Tag tone="info">{t('workspacePaseoBound')}</Tag>
+        : item.paseo.agentStatus === 'running' || item.paseo.agentStatus === 'initializing'
+          ? <Tag tone="warning">{t('workspacePaseoRunning')}</Tag>
+          : item.paseo.agentStatus === 'idle'
+            ? <Tag tone="info">{t('workspacePaseoIdle')}</Tag>
+            : item.paseo.agentStatus === 'closed'
+              ? <Tag tone="neutral">{t('workspacePaseoClosed')}</Tag>
+              : <Tag tone="info">{t('workspacePaseoBound')}</Tag>
     : null
+  const sep = t('lang').startsWith('zh') ? '；' : '; '
   return <>
     <div className="dt-row-meta">
       <Tag tone={stateTone(item.state)}>{t(`workspaceState.${item.state}`)}</Tag>
@@ -88,7 +115,7 @@ function WorkspaceMeta({ item }: { item: WorkspaceItemView }) {
       unstaged: String(item.unstagedCount ?? 0),
       untracked: String(item.untrackedCount ?? 0),
     })}</Hint>}
-    {item.blockers.length > 0 && <Hint>{t('workspaceBlockers', { reasons: item.blockers.join(', ') })}</Hint>}
+    {item.blockers.length > 0 && <Hint>{t('workspaceBlockers', { reasons: item.blockers.map(code => formatBlocker(t, code)).join(sep) })}</Hint>}
     {item.lastError && <p className="dt-banner dt-danger dt-mono">{item.lastError}</p>}
   </>
 }
@@ -134,9 +161,14 @@ function WorkspacesBody() {
 /** Lazy-loaded disclosure row mounted on the Execution page so Overview and initial Ticket polls stay subprocess-free. */
 export function WorkspacesSection() {
   const { t } = usePanel()
-  const [open, setOpen] = useState(false)
+  const [open, setOpen] = useState(readOpenPreference)
+  const toggle = () => {
+    const next = !open
+    setOpen(next)
+    writeOpenPreference(next)
+  }
   return <div className="dt-details">
-    <DisclosureRow icon={<Icon name="inbox" />} title={t('workspaceStorage')} open={open} onToggle={() => setOpen(!open)}>
+    <DisclosureRow icon={<Icon name="inbox" />} title={t('workspaceStorage')} open={open} onToggle={toggle}>
       {open && <WorkspacesBody />}
     </DisclosureRow>
   </div>

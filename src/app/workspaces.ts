@@ -656,16 +656,18 @@ export class Workspaces {
     const open = liveTicket(ticket)
     const blockers = [...(probe?.blockers ?? [])]
     if (open) blockers.unshift('ticket_open')
+    const paseoRunning = Boolean(probe?.paseo?.bound && (probe.paseo.agentStatus === 'running' || probe.paseo.agentStatus === 'initializing'))
     if (probe?.paseo?.bound && probe.paseo.ownership !== 'created') {
       blockers.push(probe.paseo.ownership === 'adopted' ? 'paseo_adopted_workspace' : 'paseo_ownership_unknown')
     }
+    if (paseoRunning) blockers.push('paseo_agent_running')
     if (state === 'reclaimed' && directoryExists) blockers.push('unexpected_directory_at_reclaimed_path')
     const plan = record?.recoveryPlan
     const redundantSnapshots = (record?.snapshots ?? [])
       .filter(entry => !entry.deletedAt && entry.generation !== plan?.generation)
       .map(entry => ({ generation: entry.generation, createdAt: entry.createdAt, bundleBytes: entry.bundleBytes, mode: entry.mode }))
 
-    const paseoAllowsReclaim = !probe?.paseo?.bound || probe.paseo.ownership === 'created'
+    const paseoAllowsReclaim = !probe?.paseo?.bound || (probe.paseo.ownership === 'created' && !paseoRunning)
     const canReclaim = !open
       && state === 'present'
       && directoryExists

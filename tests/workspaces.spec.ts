@@ -612,4 +612,27 @@ describe('Workspaces lifecycle manager', () => {
       .rejects.toThrow(WorkspaceConflictError)
     expect(existsSync(failedD.recoveryPlan!.bundlePath!)).toBe(true)
   })
+
+  it('blocks reclaim action with paseo_agent_running while bound Paseo agent is actively running', async () => {
+    const f = setupFixture()
+    const id = '9999eeee0000ffff'
+    const wt = join(f.workRoot, `demo-${id.slice(0, 12)}`)
+    git(f.base, ['worktree', 'add', '-b', `agent/demo-${id.slice(0, 12)}`, wt, 'origin/HEAD'])
+    f.store.tickets.save(makeTicket(id, wt, { at: '2026-11-30T01:00:00.000Z', by: 'executor', outcome: 'completed' }))
+    f.observePaseo.mockResolvedValueOnce({
+      bound: true,
+      workspaceId: 'wks-active',
+      agentId: 'ag-running',
+      ownership: 'created',
+      archived: false,
+      workspaceArchived: false,
+      agentStatus: 'running',
+      checkedAt: new Date().toISOString(),
+    })
+
+    const refreshed = await f.workspaces.refresh([id])
+    const item = refreshed.items.find(x => x.ticketId === id)!
+    expect(item.blockers).toContain('paseo_agent_running')
+    expect(item.actions.reclaim).toBe(false)
+  })
 })

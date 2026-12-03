@@ -250,11 +250,23 @@ it('lazy-loads workspace inventory on Execution and lets an operator refresh, re
     actions: { reclaim: true, restore: false },
   }
   server.workspaces = {
-    summary: { totalTickets: 1, presentWorktrees: 1, reclaimedWorktrees: 0, totalWorktreeBytes: 2048, totalSnapshots: 1, totalSnapshotBytes: 1024, lastProbedAt: '2026-09-22T00:00:00Z' },
-    items: [item],
+    summary: { totalTickets: 2, presentWorktrees: 2, reclaimedWorktrees: 0, totalWorktreeBytes: 4096, totalSnapshots: 1, totalSnapshotBytes: 1024, lastProbedAt: '2026-09-22T00:00:00Z' },
+    items: [
+      item,
+      {
+        ...item,
+        ticketId: 't-blocked',
+        ticketTitle: '受阻工单',
+        paseo: { bound: true, ownership: 'unknown' as const, archived: false, agentStatus: 'running', checkedAt: '2026-09-22T00:00:00Z' },
+        blockers: ['paseo_ownership_unknown', 'paseo_agent_running', 'git_operation_in_progress'],
+        redundantSnapshots: [],
+        actions: { reclaim: false, restore: false },
+      },
+    ],
   }
   server.ticketDetails.t1 = { ...server.ticketDetails.t1!, workspace: { ...item, ticketId: 't1', ticketTitle: '修复回归', state: 'reclaimed', actions: { reclaim: false, restore: true } } }
 
+  sessionStorage.removeItem('dsh-superagent:workspaces-open')
   await mount()
   await click(zh['tab.execution'])
   // Lazy-loaded: GET workspaces is not requested before expanding the disclosure row.
@@ -265,6 +277,16 @@ it('lazy-loads workspace inventory on Execution and lets an operator refresh, re
   expect(text()).toContain('2.0 KB')
   expect(text()).toContain('agent/demo-t0')
   expect(text()).toContain(zh.workspacePaseoBound)
+  expect(text()).toContain(zh.workspacePaseoRunning)
+  expect(text()).toContain(zh['workspaceBlocker.paseo_ownership_unknown'])
+  expect(text()).toContain(zh['workspaceBlocker.paseo_agent_running'])
+  expect(text()).toContain(zh['workspaceBlocker.git_operation_in_progress'])
+  expect(text()).not.toContain('paseo_ownership_unknown')
+
+  // Switching to another tab and back preserves the expanded disclosure state!
+  await click(tab(zh['tab.overview']))
+  await click(tab(zh['tab.execution']))
+  expect(text()).toContain('agent/demo-t0')
 
   await click(zh.workspaceRefresh)
   expect(server.requests.some(request => request.path === 'workspaces/refresh' && request.method === 'POST')).toBe(true)
@@ -297,4 +319,5 @@ it('lazy-loads workspace inventory on Execution and lets an operator refresh, re
     method: 'POST',
     body: { expectedGeneration: 2 },
   })
+  sessionStorage.removeItem('dsh-superagent:workspaces-open')
 })
