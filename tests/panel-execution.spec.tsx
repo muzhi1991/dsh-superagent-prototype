@@ -222,3 +222,79 @@ it('sends one stop for a double click on Confirm', async () => {
   await act(async () => { confirm.click(); confirm.click() })
   expect(server.requests.filter(request => request.path === 'tickets/t1/stop')).toHaveLength(1)
 })
+
+it('lazy-loads workspace inventory on Execution and lets an operator refresh, reclaim, restore, and delete redundant snapshots', async () => {
+  const item = {
+    ticketId: 't0',
+    ticketTitle: '旧工单',
+    ticketOpen: false,
+    endedOutcome: 'stopped',
+    state: 'present' as const,
+    generation: 2,
+    directory: '/w/t0',
+    managedRepo: '/w/repo',
+    ownershipOk: true,
+    directoryExists: true,
+    directoryBytes: 2048,
+    branch: 'agent/demo-t0',
+    detached: false,
+    stagedCount: 1,
+    unstagedCount: 0,
+    untrackedCount: 2,
+    snapshotBytes: 1024,
+    snapshotUniqueCopy: false,
+    paseo: { bound: true, ownership: 'created' as const, archived: false, checkedAt: '2026-09-22T00:00:00Z' },
+    blockers: [],
+    probedAt: '2026-09-22T00:00:00Z',
+    redundantSnapshots: [{ generation: 1, createdAt: '2026-09-21T00:00:00Z', bundleBytes: 512, mode: 'from_snapshot_head' as const }],
+    actions: { reclaim: true, restore: false },
+  }
+  server.workspaces = {
+    summary: { totalTickets: 1, presentWorktrees: 1, reclaimedWorktrees: 0, totalWorktreeBytes: 2048, totalSnapshots: 1, totalSnapshotBytes: 1024, lastProbedAt: '2026-09-22T00:00:00Z' },
+    items: [item],
+  }
+  server.ticketDetails.t1 = { ...server.ticketDetails.t1!, workspace: { ...item, ticketId: 't1', ticketTitle: '修复回归', state: 'reclaimed', actions: { reclaim: false, restore: true } } }
+
+  await mount()
+  await click(zh['tab.execution'])
+  // Lazy-loaded: GET workspaces is not requested before expanding the disclosure row.
+  expect(server.requests.some(request => request.path === 'workspaces')).toBe(false)
+
+  await click(zh.workspaceStorage)
+  expect(server.requests.some(request => request.path === 'workspaces')).toBe(true)
+  expect(text()).toContain('2.0 KB')
+  expect(text()).toContain('agent/demo-t0')
+  expect(text()).toContain(zh.workspacePaseoBound)
+
+  await click(zh.workspaceRefresh)
+  expect(server.requests.some(request => request.path === 'workspaces/refresh' && request.method === 'POST')).toBe(true)
+
+  await click(zh.workspaceReclaim)
+  await click(zh.confirm)
+  expect(server.requests.find(request => request.path === 'tickets/t0/workspace/reclaim')).toMatchObject({
+    method: 'POST',
+    body: { expectedGeneration: 2 },
+  })
+
+  await click(zh.workspaceDeleteSnapshot.replace('{generation}', '1'))
+  await click(zh.confirm)
+  expect(server.requests.find(request => request.path === 'tickets/t0/workspace/snapshots/delete')).toMatchObject({
+    method: 'POST',
+    body: { generation: 1, expectedGeneration: 3 },
+  })
+
+  // Ticket detail page renders workspace disclosure inside .dt-details without breaking section headings,
+  // and scopes its refresh button to just this ticketId!
+  at({ page: 'execution', id: 't1' })
+  await remount()
+  expect(all('.dt-section-title').map(title => title.querySelector('.dt-section-name')?.textContent)).toEqual(['授权详情', '未送达的输入', '订阅的线程'])
+  await click(`${zh.workspaceStorage} · ${zh['workspaceState.reclaimed']}`)
+  await click(zh.workspaceRefresh)
+  expect(server.requests.some(request => request.path === 'workspaces/refresh?ticketId=t1' && request.method === 'POST')).toBe(true)
+  await click(zh.workspaceRestore)
+  await click(zh.confirm)
+  expect(server.requests.find(request => request.path === 'tickets/t1/workspace/restore')).toMatchObject({
+    method: 'POST',
+    body: { expectedGeneration: 2 },
+  })
+})

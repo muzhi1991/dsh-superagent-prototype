@@ -33,6 +33,7 @@
     "scripts/paseo-agent.mjs",
     "docs/paseo-delegation.md",
     "scripts/paseo-profile.mjs",
+    "scripts/paseo-workspace.mjs",
     "docs/mcp-channel.md"
   ],
   "dsh": {

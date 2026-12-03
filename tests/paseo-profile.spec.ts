@@ -3,7 +3,11 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-const fake = vi.hoisted(() => ({ call: vi.fn(), create: vi.fn(), close: vi.fn(), directory: '', project: 'project' }))
+const fake = vi.hoisted(() => ({
+  call: vi.fn(), create: vi.fn(), close: vi.fn(), directory: '', project: 'project',
+  dcConnect: vi.fn(), dcClose: vi.fn(), findWorkspace: vi.fn(), listTerminals: vi.fn(),
+  archiveWorkspace: vi.fn(), inspectWorkspaceRecovery: vi.fn(), undoWorkspaceArchive: vi.fn(), refreshAgent: vi.fn(),
+}))
 vi.mock('@modelcontextprotocol/sdk/client/index.js', () => ({ Client: class {
   connect = vi.fn(); close = fake.close; callTool = fake.call
 } }))
@@ -13,8 +17,18 @@ vi.mock('@getpaseo/client', () => ({ createPaseoClient: () => ({
     refresh: async () => ({}), projectId: fake.project, get directory() { return fake.directory }, agents: { create: fake.create },
   }) },
 }) }))
+vi.mock('@getpaseo/client/internal/daemon-client', () => ({ DaemonClient: class {
+  connect = fake.dcConnect
+  close = fake.dcClose
+  findWorkspace = fake.findWorkspace
+  listTerminals = fake.listTerminals
+  archiveWorkspace = fake.archiveWorkspace
+  inspectWorkspaceRecovery = fake.inspectWorkspaceRecovery
+  undoWorkspaceArchive = fake.undoWorkspaceArchive
+  refreshAgent = fake.refreshAgent
+} }))
 // @ts-expect-error standalone executable
-import { resolveProfile, launchProfileAgent } from '../scripts/paseo-profile.mjs'
+import { resolveProfile, launchProfileAgent, archivePaseoWorkspaceSdk, recoverPaseoBindingSdk } from '../scripts/paseo-profile.mjs'
 afterEach(() => vi.resetAllMocks())
 const config = { mcpUrl: 'http://127.0.0.1:6767/mcp/agents', profile: 'entry', env: { GIT_AUTHOR_NAME: 'bot' } }
 const entry = { id: 'entry', name: 'Orchestrator', provider: 'codex', model: 'model-a', modeId: 'full-access', thinkingOptionId: 'high', notes: 'Coordinate work', options: { fast_mode: true } }
@@ -49,5 +63,33 @@ describe('live Paseo profile contract', () => {
       await expect(launchProfileAgent(config, binding, profile, 'Task')).rejects.toThrow('does not match')
       expect(fake.create).toHaveBeenCalledOnce()
     } finally { await rm(temp, { recursive: true, force: true }) }
+  })
+
+  it('verifies workspace archived/restored state via DaemonClient and propagates inspectWorkspaceRecovery errors', async () => {
+    // Archive verifies findWorkspace returns null afterward
+    fake.findWorkspace.mockResolvedValueOnce({ id: 'wks_1' }).mockResolvedValueOnce(null)
+    fake.archiveWorkspace.mockResolvedValueOnce({ archivedAt: '2026-12-03T00:00:00Z', error: null })
+    expect(await archivePaseoWorkspaceSdk(config, 'wks_1')).toEqual({ archived: true, alreadyArchived: false })
+
+    // Archive on an unknown workspace ID (not active AND not archived on this daemon) MUST fail closed!
+    fake.findWorkspace.mockResolvedValueOnce(null)
+    fake.inspectWorkspaceRecovery.mockResolvedValueOnce({ kind: 'not_found' })
+    await expect(archivePaseoWorkspaceSdk(config, 'wks_wrong_host')).rejects.toThrow('neither active nor archived')
+
+    // Recovery propagates inspectWorkspaceRecovery failure instead of swallowing it!
+    fake.findWorkspace.mockResolvedValueOnce(null)
+    fake.inspectWorkspaceRecovery.mockRejectedValueOnce(new Error('daemon disconnected'))
+    await expect(recoverPaseoBindingSdk(config, { ticketId: 't1', workspaceId: 'wks_1', agentId: 'ag_1' })).rejects.toThrow('daemon disconnected')
+    expect(fake.refreshAgent).not.toHaveBeenCalled()
+
+    // Full verified recovery: findWorkspace(null) -> inspect(recoverable) -> undoWorkspaceArchive -> findWorkspace(active) -> refreshAgent
+    fake.findWorkspace.mockResolvedValueOnce(null).mockResolvedValueOnce({ id: 'wks_1' })
+    fake.inspectWorkspaceRecovery.mockResolvedValueOnce({ kind: 'recoverable' })
+    fake.undoWorkspaceArchive.mockResolvedValueOnce(undefined)
+    fake.refreshAgent.mockResolvedValueOnce({ status: 'idle' })
+    expect(await recoverPaseoBindingSdk(config, { ticketId: 't1', workspaceId: 'wks_1', agentId: 'ag_1' }))
+      .toEqual({ workspaceRestored: true, workspaceActive: true, agentRefreshed: true })
+    expect(fake.undoWorkspaceArchive).toHaveBeenCalledWith('wks_1')
+    expect(fake.refreshAgent).toHaveBeenCalledWith('ag_1')
   })
 })

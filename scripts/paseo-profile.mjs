@@ -1,8 +1,33 @@
-/** Resolve launch policy from the live Paseo host, never from a copied profile. */
+/** Resolve launch policy and manage workspace/agent archive & recovery via the live Paseo host. */
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { realpath } from 'node:fs/promises'
 import { createPaseoClient } from '@getpaseo/client'
+import { DaemonClient } from '@getpaseo/client/internal/daemon-client'
+
+const PASEO_SDK_TIMEOUT_MS = 30_000
+
+function wsUrlOf(config) {
+  const url = new URL(config.mcpUrl)
+  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
+  url.pathname = '/ws'; url.search = ''
+  return url.toString()
+}
+
+async function withTimeout(promise, ms, label) {
+  const budget = Math.max(500, ms)
+  let timer
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`Paseo ${label} timed out after ${budget}ms`)), budget)
+      }),
+    ])
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
 
 export async function paseoTool(config, name, args = {}) {
   if (new URL(config.mcpUrl).search) throw new Error('Use the host MCP endpoint without agent-scoped query parameters')
@@ -40,17 +65,14 @@ export function delegationPrompt(binding, branch, task, profile) {
 
 /** The SDK preserves env and provider options that the CLI cannot express together. */
 export async function launchProfileAgent(config, binding, profile, prompt) {
-  const url = new URL(config.mcpUrl)
-  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
-  url.pathname = '/ws'; url.search = ''
-  const client = createPaseoClient({ url: url.toString(), reconnect: { enabled: false } })
+  const client = createPaseoClient({ url: wsUrlOf(config), reconnect: { enabled: false } })
   try {
-    await client.connect()
+    await withTimeout(client.connect(), PASEO_SDK_TIMEOUT_MS, 'connect')
     const workspace = client.workspaces.ref(binding.workspaceId)
-    if (!await workspace.refresh() || workspace.projectId !== binding.projectId || await realpath(workspace.directory) !== binding.cwd) {
+    if (!await withTimeout(workspace.refresh(), PASEO_SDK_TIMEOUT_MS, 'workspace.refresh') || workspace.projectId !== binding.projectId || await realpath(workspace.directory) !== binding.cwd) {
       throw new Error('Paseo MCP/SDK host does not match the bound CLI workspace')
     }
-    const agent = await workspace.agents.create({
+    const agent = await withTimeout(workspace.agents.create({
       config: { provider: `${profile.provider}/${profile.model}`,
         ...(profile.mode ? { modeId: profile.mode } : {}),
         ...(profile.thinking ? { thinkingOptionId: profile.thinking } : {}),
@@ -58,7 +80,92 @@ export async function launchProfileAgent(config, binding, profile, prompt) {
       title: binding.title.slice(0, 60), env: config.env, prompt,
       labels: { 'superagent-binding': binding.label },
       idempotencyKey: binding.label,
-    })
+    }), PASEO_SDK_TIMEOUT_MS, 'agents.create')
     return { agentId: agent.id, status: agent.status }
-  } finally { await client.close() }
+  } finally { try { await client.close() } catch {} }
+}
+
+/** Inspects live remote Paseo workspace active status and active terminals by workspaceId. */
+export async function inspectPaseoWorkspaceSdk(config, workspaceId, timeoutMs = PASEO_SDK_TIMEOUT_MS) {
+  const deadline = Date.now() + timeoutMs
+  const remaining = () => Math.max(500, deadline - Date.now())
+  const dc = new DaemonClient({ url: wsUrlOf(config), clientId: `dsh-inspect-${workspaceId}`, reconnect: { enabled: false } })
+  try {
+    await withTimeout(dc.connect(), remaining(), 'connect')
+    const workspace = await withTimeout(dc.findWorkspace(workspaceId), remaining(), 'findWorkspace')
+    let terminals = []
+    if (workspace) {
+      const termPayload = await withTimeout(dc.listTerminals(undefined, undefined, { workspaceId }), remaining(), 'listTerminals')
+      terminals = termPayload?.terminals ?? []
+    }
+    return { active: Boolean(workspace), workspace, terminals }
+  } finally { try { await dc.close() } catch {} }
+}
+
+/**
+ * Archives an owned Paseo local workspace (and its agents/terminals) with a bounded deadline,
+ * then verifies the workspace is no longer active on the remote Paseo daemon. Does not delete local directories.
+ */
+export async function archivePaseoWorkspaceSdk(config, workspaceId, timeoutMs = PASEO_SDK_TIMEOUT_MS) {
+  const deadline = Date.now() + timeoutMs
+  const remaining = () => Math.max(500, deadline - Date.now())
+  const dc = new DaemonClient({ url: wsUrlOf(config), clientId: `dsh-archive-${workspaceId}`, reconnect: { enabled: false } })
+  try {
+    await withTimeout(dc.connect(), remaining(), 'connect')
+    const before = await withTimeout(dc.findWorkspace(workspaceId), remaining(), 'findWorkspace')
+    if (!before) {
+      // Confirm this daemon actually knows the workspace as archived rather than treating a missing/wrong-host ID as archived.
+      const recovery = await withTimeout(dc.inspectWorkspaceRecovery(workspaceId), remaining(), 'inspectWorkspaceRecovery')
+      if (!recovery || (recovery.kind !== 'recoverable' && recovery.kind !== 'archived')) {
+        throw new Error(`Paseo workspace ${workspaceId} is neither active nor archived on this daemon (kind=${recovery?.kind ?? 'unknown'})`)
+      }
+      return { archived: true, alreadyArchived: true }
+    }
+    const result = await withTimeout(dc.archiveWorkspace(workspaceId), remaining(), 'archiveWorkspace')
+    if (result?.error) throw new Error(`Paseo workspace archive failed: ${result.error}`)
+    const after = await withTimeout(dc.findWorkspace(workspaceId), remaining(), 'verifyArchivedWorkspace')
+    if (after) {
+      throw new Error(`Paseo workspace ${workspaceId} is still active after archive`)
+    }
+    return { archived: true, alreadyArchived: false }
+  } finally { try { await dc.close() } catch {} }
+}
+
+/**
+ * Verifies workspace recovery state, runs `undoWorkspaceArchive` when archived, confirms the workspace is active again,
+ * and reloads the bound agent back to idle. Propagates errors strictly; never swallows recovery inspection failures.
+ */
+export async function recoverPaseoBindingSdk(config, binding, timeoutMs = PASEO_SDK_TIMEOUT_MS) {
+  const deadline = Date.now() + timeoutMs
+  const remaining = () => Math.max(500, deadline - Date.now())
+  const dc = new DaemonClient({ url: wsUrlOf(config), clientId: `dsh-recover-${binding.ticketId}`, reconnect: { enabled: false } })
+  try {
+    await withTimeout(dc.connect(), remaining(), 'connect')
+    let workspaceRestored = false
+    let workspaceActive = false
+    if (binding.workspaceId) {
+      const existing = await withTimeout(dc.findWorkspace(binding.workspaceId), remaining(), 'findWorkspace')
+      if (existing) {
+        workspaceActive = true
+      } else {
+        const recovery = await withTimeout(dc.inspectWorkspaceRecovery(binding.workspaceId), remaining(), 'inspectWorkspaceRecovery')
+        if (!recovery || recovery.kind !== 'recoverable') {
+          throw new Error(`Paseo workspace ${binding.workspaceId} is not recoverable (kind=${recovery?.kind ?? 'unknown'})`)
+        }
+        await withTimeout(dc.undoWorkspaceArchive(binding.workspaceId), remaining(), 'undoWorkspaceArchive')
+        const afterUndo = await withTimeout(dc.findWorkspace(binding.workspaceId), remaining(), 'verifyWorkspaceRestored')
+        if (!afterUndo) {
+          throw new Error(`Paseo workspace ${binding.workspaceId} remained inactive after undoWorkspaceArchive`)
+        }
+        workspaceRestored = true
+        workspaceActive = true
+      }
+    }
+    let agentRefreshed = false
+    if (binding.agentId) {
+      await withTimeout(dc.refreshAgent(binding.agentId), remaining(), 'refreshAgent')
+      agentRefreshed = true
+    }
+    return { workspaceRestored, workspaceActive, agentRefreshed }
+  } finally { try { await dc.close() } catch {} }
 }

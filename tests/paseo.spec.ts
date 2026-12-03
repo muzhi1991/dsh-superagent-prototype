@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
+import { archivePaseoWorkspace, releasePaseoWriteBarrier } from '../src/executor/paseo.ts'
+import { copyFile, symlink } from 'node:fs/promises'
 // The CLI is shipped as native ESM, independently of the plugin bundle.
 // @ts-expect-error standalone executable has no TS declaration
 import { command } from '../scripts/paseo-agent.mjs'
@@ -28,7 +30,7 @@ if(args[0]==='workspace'&&args[1]==='ls') result=[{workspaceId:'existing',projec
 if(args[0]==='project') result=[{projectId:'risk',name:'Risk'}];
 if(args[0]==='ls') { const f=${JSON.stringify(join(root, 'children.json'))}; result=fs.existsSync(f)?JSON.parse(fs.readFileSync(f)):[]; const label=args.indexOf('--label'); if(label>=0){const [key,value]=args[label+1].split('=');result=result.filter(a=>a.labels?.[key]===value);} }
 if(args[0]==='run') result={agentId:'child',status:'running'};
-if(args[0]==='inspect') result={Cwd:${JSON.stringify(cwd)},Status:'idle',Archived:false};
+if(args[0]==='inspect') { const sf=${JSON.stringify(join(root, 'agent-state.json'))}; result=fs.existsSync(sf)?JSON.parse(fs.readFileSync(sf)):{Cwd:${JSON.stringify(cwd)},Status:'idle',Archived:false}; }
 if(args[0]==='send') result={status:'sent'};
 if(args[0]==='wait') { result={status:'idle'}; const f=${JSON.stringify(join(root, 'children.json'))}; if(args[1]!=='child'&&fs.existsSync(f)){const rows=JSON.parse(fs.readFileSync(f));for(const a of rows)if(a.id===args[1])a.status='idle';fs.writeFileSync(f,JSON.stringify(rows));} }
 console.log(args[0]==='logs'?'Assistant: verified':JSON.stringify(result));\n`, { mode: 0o755 })
@@ -130,4 +132,160 @@ it('waits for descendants and stops only the bound team', async () => {
   const stopped = await f.run('stop')
   expect(stopped.stoppedChildren).toEqual(['programmer', 'reviewer'])
   expect((await f.calls()).filter(c => c.args[0] === 'stop').map(c => c.args[1])).toEqual(['child', 'programmer', 'reviewer'])
+})
+
+describe('Paseo archive, observe, write barrier, and stateful SDK recovery', () => {
+  it('keeps observe strictly read-only, rejects adopted/unknown/missing-mcpUrl/shared/terminal archives, and separates agentArchived from workspaceArchived', async () => {
+    const f = await fixture()
+    // Truly read-only observe: must NOT create paseo-bindings directory!
+    const obs0 = await f.run('observe')
+    expect(obs0.bound).toBe(false)
+    await expect(readFile(join(f.state, 'paseo-bindings', 'ticket-a.json'))).rejects.toThrow()
+    expect(await realpath(join(f.state, 'paseo-bindings')).then(() => true, () => false)).toBe(false)
+
+    // Adopted workspace -> archive MUST refuse!
+    await f.run('ensure', '--directory', f.cwd, '--prompt-file', f.prompt)
+    const obs1 = await f.run('observe')
+    expect(obs1.bound).toBe(true)
+    expect(obs1.ownership).toBe('adopted')
+    await expect(f.run('archive')).rejects.toThrow('adopted')
+
+    // Legacy binding without workspaceOwnership ('unknown') -> archive MUST refuse!
+    const bindingFile = join(f.state, 'paseo-bindings', 'ticket-a.json')
+    const saved = JSON.parse(await readFile(bindingFile, 'utf8'))
+    const { workspaceOwnership: _drop, ...legacy } = saved
+    await writeFile(bindingFile, JSON.stringify(legacy))
+    await expect(f.run('archive')).rejects.toThrow('unknown')
+
+    // Ownership = created, but NO mcpUrl -> archive MUST refuse (CLI cannot unarchive workspaces)!
+    await writeFile(bindingFile, JSON.stringify({ ...saved, workspaceOwnership: 'created' }))
+    await expect(f.run('archive')).rejects.toThrow('mcpUrl')
+
+    // Enable mcpUrl now for reversible SDK archive/recovery tests
+    const cfgPath = join(f.state, 'paseo.json')
+    const cfg = JSON.parse(await readFile(cfgPath, 'utf8'))
+    await writeFile(cfgPath, JSON.stringify({ ...cfg, mcpUrl: 'http://127.0.0.1:6767/mcp/agents' }))
+
+    // Foreign agent sharing workspaceId OR operating inside a subdirectory of binding.cwd -> MUST refuse!
+    await writeFile(join(f.root, 'children.json'), JSON.stringify([{ id: 'other-sub', status: 'running', cwd: join(f.cwd, 'subdir'), labels: {} }]))
+    await expect(f.run('archive')).rejects.toThrow('shared Paseo workspace')
+    await writeFile(join(f.root, 'children.json'), JSON.stringify([{ id: 'other-wks', status: 'running', workspaceId: 'existing', cwd: '/elsewhere', labels: {} }]))
+    await expect(f.run('archive')).rejects.toThrow('shared Paseo workspace')
+    await writeFile(join(f.root, 'children.json'), JSON.stringify([]))
+
+    // Active terminal in workspace -> MUST refuse!
+    const inspectSpy = vi.spyOn(profiles, 'inspectPaseoWorkspaceSdk').mockResolvedValueOnce({
+      active: true, workspace: { id: 'existing' }, terminals: [{ id: 'term-1' }],
+    })
+    await expect(f.run('archive')).rejects.toThrow('active terminal')
+    expect(inspectSpy).toHaveBeenCalledOnce()
+
+    // `stop` on an already-archived single agent records ONLY agentArchived, NEVER workspaceArchived!
+    await writeFile(join(f.root, 'agent-state.json'), JSON.stringify({ Cwd: f.cwd, Status: 'closed', Archived: true }))
+    const stopped = await f.run('stop')
+    expect(stopped.agentArchived).toBe(true)
+    const afterStop = JSON.parse(await readFile(bindingFile, 'utf8'))
+    expect(afterStop.agentArchived).toBe(true)
+    expect(afterStop.workspaceArchived).toBeUndefined()
+  })
+
+  it('enforces durable write barrier across archive->delete, blocks concurrent send/ensure, and verifies stateful workspace+agent recovery', async () => {
+    const f = await fixture()
+    const cfgPath = join(f.state, 'paseo.json')
+    const cfg = JSON.parse(await readFile(cfgPath, 'utf8'))
+    await writeFile(cfgPath, JSON.stringify({ ...cfg, mcpUrl: 'http://127.0.0.1:6767/mcp/agents' }))
+    await f.run('ensure', '--directory', f.cwd, '--prompt-file', f.prompt)
+    const bindingFile = join(f.state, 'paseo-bindings', 'ticket-a.json')
+    const saved = JSON.parse(await readFile(bindingFile, 'utf8'))
+    await writeFile(bindingFile, JSON.stringify({ ...saved, workspaceOwnership: 'created' }))
+
+    let workspaceActive = true
+    const agentStatePath = join(f.root, 'agent-state.json')
+    await writeFile(agentStatePath, JSON.stringify({ Cwd: f.cwd, Status: 'idle', Archived: false }))
+
+    vi.spyOn(profiles, 'inspectPaseoWorkspaceSdk').mockImplementation(async () => ({
+      active: workspaceActive,
+      workspace: workspaceActive ? { id: 'existing' } : null,
+      terminals: [],
+    }))
+    const archSdk = vi.spyOn(profiles, 'archivePaseoWorkspaceSdk').mockImplementation(async () => {
+      workspaceActive = false
+      await writeFile(agentStatePath, JSON.stringify({ Cwd: f.cwd, Status: 'closed', Archived: true }))
+      return { archived: true, alreadyArchived: false }
+    })
+    const recSdk = vi.spyOn(profiles, 'recoverPaseoBindingSdk').mockImplementation(async () => {
+      workspaceActive = true
+      await writeFile(agentStatePath, JSON.stringify({ Cwd: f.cwd, Status: 'idle', Archived: false }))
+      return { workspaceRestored: true, workspaceActive: true, agentRefreshed: true }
+    })
+
+    // Archive with operation-id sets durable write barrier AND archives workspace + agent
+    const arch = await f.run('archive', '--operation-id', 'op-reclaim-1')
+    expect(arch.archived).toBe(true)
+    expect(archSdk).toHaveBeenCalledOnce()
+
+    // While write barrier is active, concurrent send OR ensure MUST be blocked immediately!
+    await expect(f.run('send', '--request', 'race-1', '--prompt-file', f.prompt)).rejects.toThrow('write barrier')
+    await expect(f.run('ensure', '--directory', f.cwd, '--prompt-file', f.prompt)).rejects.toThrow('write barrier')
+    expect(recSdk).not.toHaveBeenCalled()
+
+    // Directory deleted -> stop stays idempotent without ENOENT
+    await rm(f.cwd, { recursive: true, force: true })
+    const stopDeleted = await f.run('stop')
+    expect(stopDeleted.directoryMissing).toBe(true)
+
+    // Wrong operation-id cannot clear the barrier; matching operation-id releases it!
+    const wrongRelease = await f.run('release-barrier', '--operation-id', 'other-op')
+    expect(wrongRelease.released).toBe(false)
+    const okRelease = await f.run('release-barrier', '--operation-id', 'op-reclaim-1')
+    expect(okRelease.released).toBe(true)
+
+    // Recreate directory -> send now triggers verified recovery and transitions agent back to idle!
+    await mkdir(f.cwd, { recursive: true })
+    const sent = await f.run('send', '--request', 'after-restore', '--prompt-file', f.prompt)
+    expect(recSdk).toHaveBeenCalledOnce()
+    expect(sent.binding.workspaceArchived).toBe(false)
+    expect(sent.binding.agentArchived).toBe(false)
+    expect(sent.binding.archived).toBe(false)
+  })
+
+  it('Round2 P0#3: blocks archive if binding exists while paseo.json is missing, and barriers unbound tickets against concurrent first ensure', async () => {
+    const f = await fixture()
+    // Case A: unbound ticket while paseo.json exists -> archive writes unboundBarrier stub that blocks concurrent first ensure!
+    const archUnbound = await f.run('archive', '--operation-id', 'op-unbound-1')
+    expect(archUnbound.barrierSet).toBe(true)
+    expect(archUnbound.bound).toBe(false)
+    await expect(f.run('ensure', '--directory', f.cwd, '--prompt-file', f.prompt)).rejects.toThrow('write barrier')
+    // Mismatched operation-id via bridge MUST throw instead of silently ignoring mismatch!
+    await expect(releasePaseoWriteBarrier(f.state, 'ticket-a', 'wrong-op')).rejects.toThrow('held by another operation')
+    // Release matching operation-id unlinks stub cleanly, allowing ensure to succeed afterward!
+    const rel = await f.run('release-barrier', '--operation-id', 'op-unbound-1')
+    expect(rel.released).toBe(true)
+    const ensured = await f.run('ensure', '--directory', f.cwd, '--prompt-file', f.prompt)
+    expect(ensured.binding.agentId).toBe('child')
+
+    // Case B: existing binding + paseo.json removed -> archivePaseoWorkspace bridge MUST throw (fail closed)!
+    await rm(join(f.state, 'paseo.json'))
+    await expect(archivePaseoWorkspace(f.state, 'ticket-a', 'op-missing-cfg')).rejects.toThrow('paseo.json is missing')
+  })
+
+  it('Round3 P1#5: packaged scripts listed in package.json.files execute standalone observe cleanly without missing module errors', async () => {
+    const pkg = JSON.parse(await readFile(join(process.cwd(), 'package.json'), 'utf8')) as { files: string[] }
+    expect(pkg.files).toContain('scripts/paseo-agent.mjs')
+    expect(pkg.files).toContain('scripts/paseo-profile.mjs')
+    expect(pkg.files).toContain('scripts/paseo-workspace.mjs')
+
+    const stage = await realpath(await mkdtemp(join(tmpdir(), 'paseo-pkg-smoke-')))
+    roots.push(stage)
+    await mkdir(join(stage, 'scripts'), { recursive: true })
+    await mkdir(join(stage, 'empty-state'), { recursive: true })
+    await symlink(join(process.cwd(), 'node_modules'), join(stage, 'node_modules'))
+    for (const rel of pkg.files.filter(f => f.startsWith('scripts/paseo-'))) {
+      await copyFile(join(process.cwd(), rel), join(stage, rel))
+    }
+    const { stdout } = await promisify(execFile)(process.execPath, [
+      join(stage, 'scripts/paseo-agent.mjs'), 'observe', '--state', join(stage, 'empty-state'), '--ticket', 'pkg-check',
+    ])
+    expect(JSON.parse(stdout)).toMatchObject({ bound: false, configured: false })
+  })
 })

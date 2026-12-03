@@ -8,6 +8,9 @@ import type { SettingsView } from './views/settings.ts'
 import type { SourceStatusView } from './views/sources.ts'
 import type { DecisionListView, SearchView, ThreadDetailView, ThreadListView } from './views/threads.ts'
 import type { TicketListView } from './views/tickets.ts'
+import type { WorkspaceItemView, WorkspaceState, WorkspacesView } from './workspace-model.ts'
+
+export type { WorkspaceItemView, WorkspaceState, WorkspacesView }
 
 export const TICKET_FILTERS = ['open', 'person', 'working', 'idle', 'ended'] as const
 export const THREAD_FILTERS = ['subscribed', 'evaluating', 'recent', 'all'] as const
@@ -34,6 +37,11 @@ export interface Api {
   'GET tickets/:id': { response: TicketPageView }
   'POST tickets/:id/retry': { response: { retried: true } }
   'POST tickets/:id/stop': { response: { stopped: true } }
+  'GET workspaces': { response: WorkspacesView }
+  'POST workspaces/refresh': { query?: { ticketId?: string }; response: WorkspacesView }
+  'POST tickets/:id/workspace/reclaim': { body: { expectedGeneration: number }; response: { operationId: string; state: WorkspaceState; generation: number } }
+  'POST tickets/:id/workspace/restore': { body: { expectedGeneration: number }; response: { operationId: string; state: WorkspaceState; generation: number } }
+  'POST tickets/:id/workspace/snapshots/delete': { body: { generation: number; expectedGeneration: number }; response: { deleted: true; generation: number } }
   'POST executor/pause': { body: { paused: boolean }; response: { paused: boolean } }
   'PUT settings/:block': { body: { value: unknown; revision: number }; response: { revision: number; restarting: boolean } }
   'GET policy/history': { response: HistoryView }

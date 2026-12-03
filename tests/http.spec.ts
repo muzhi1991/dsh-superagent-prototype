@@ -3,6 +3,7 @@ import { z } from 'zod'
 import { registerHttp } from '../src/app/http.ts'
 import { PromptConflict } from '../src/app/prompts.ts'
 import { SettingsConflict } from '../src/app/settings.ts'
+import { WorkspaceBadRequestError, WorkspaceConflictError, WorkspaceNotFoundError } from '../src/app/workspaces.ts'
 import type { HttpHost } from '../src/app/http.ts'
 import { SettingsSchema } from '../src/policy.ts'
 import { SetupError } from '../src/setup.ts'
@@ -95,4 +96,59 @@ it('answers a prompt save that lost a race with 409, and a settings body over 12
   expect(await call('PUT', 'settings/executor', { value, revision: 0 })).toEqual({ status: 400,
     body: { error: `Request exceeds ${128 * 1024} bytes` } })
   expect(saves).toEqual([])
+})
+
+it('serves workspace inventory, refresh, reclaim, restore, and snapshot deletion with proper error codes', async () => {
+  const calls: unknown[] = []
+  const sample = {
+    summary: { totalTickets: 1, presentWorktrees: 1, reclaimedWorktrees: 0, totalWorktreeBytes: 4096, totalSnapshots: 0, totalSnapshotBytes: 0 },
+    items: [],
+  }
+  const call = serve({
+    store: { tickets: { get: (id: string) => id === 'unknown' ? undefined : { id } } },
+    workspaces: {
+      list: () => sample,
+      refresh: async (ticketIds?: string[]) => { calls.push(['refresh', ticketIds]); return sample },
+      reclaim: async (id: string, expectedGeneration: number) => {
+        calls.push(['reclaim', id, expectedGeneration])
+        if (id === 'missing') throw new WorkspaceNotFoundError('Workspace not found')
+        if (id === 'stale') throw new WorkspaceConflictError('Workspace generation mismatch')
+        if (id === 'blocked') throw new WorkspaceBadRequestError('Workspace has reclaim blockers')
+        return { operationId: 'op-1', state: 'reclaimed', generation: expectedGeneration + 1 }
+      },
+      restore: async (id: string, expectedGeneration?: number) => {
+        calls.push(['restore', id, expectedGeneration])
+        return { operationId: 'op-2', state: 'present', generation: (expectedGeneration ?? 0) + 1 }
+      },
+      deleteSnapshot: async (id: string, generation: number, expectedGeneration: number) => {
+        calls.push(['deleteSnapshot', id, generation, expectedGeneration])
+        if (generation === 1) throw new WorkspaceConflictError('Cannot delete active snapshot')
+        return { deleted: true, generation: expectedGeneration + 1 }
+      },
+    },
+  })
+  expect(await call('GET', 'workspaces')).toEqual({ status: 200, body: sample })
+  expect(await call('POST', 'workspaces/refresh')).toEqual({ status: 200, body: sample })
+  expect(await call('POST', 'workspaces/refresh?ticketId=t1')).toEqual({ status: 200, body: sample })
+  expect(await call('POST', 'tickets/t1/workspace/reclaim', {})).toMatchObject({ status: 400, body: { issues: [{ path: 'expectedGeneration' }] } })
+  expect(await call('POST', 'tickets/unknown/workspace/reclaim', { expectedGeneration: 1 })).toEqual({ status: 404, body: { error: 'Ticket not found' } })
+  expect(await call('POST', 'tickets/missing/workspace/reclaim', { expectedGeneration: 1 })).toEqual({ status: 404, body: { error: 'Workspace not found' } })
+  expect(await call('POST', 'tickets/stale/workspace/reclaim', { expectedGeneration: 1 })).toEqual({ status: 409, body: { error: 'Workspace generation mismatch' } })
+  expect(await call('POST', 'tickets/blocked/workspace/reclaim', { expectedGeneration: 1 })).toEqual({ status: 400, body: { error: 'Workspace has reclaim blockers' } })
+  expect(await call('POST', 'tickets/t1/workspace/reclaim', { expectedGeneration: 2 })).toEqual({ status: 200, body: { operationId: 'op-1', state: 'reclaimed', generation: 3 } })
+  expect(await call('POST', 'tickets/t1/workspace/restore', { expectedGeneration: 3 })).toEqual({ status: 200, body: { operationId: 'op-2', state: 'present', generation: 4 } })
+  expect(await call('POST', 'tickets/t1/workspace/snapshots/delete', { generation: 0 })).toMatchObject({ status: 400, body: { issues: [{ path: 'expectedGeneration' }] } })
+  expect(await call('POST', 'tickets/t1/workspace/snapshots/delete', { generation: 1, expectedGeneration: 4 })).toEqual({ status: 409, body: { error: 'Cannot delete active snapshot' } })
+  expect(await call('POST', 'tickets/t1/workspace/snapshots/delete', { generation: 0, expectedGeneration: 4 })).toEqual({ status: 200, body: { deleted: true, generation: 5 } })
+  expect(calls).toEqual([
+    ['refresh', undefined],
+    ['refresh', ['t1']],
+    ['reclaim', 'missing', 1],
+    ['reclaim', 'stale', 1],
+    ['reclaim', 'blocked', 1],
+    ['reclaim', 't1', 2],
+    ['restore', 't1', 3],
+    ['deleteSnapshot', 't1', 1, 4],
+    ['deleteSnapshot', 't1', 0, 4],
+  ])
 })

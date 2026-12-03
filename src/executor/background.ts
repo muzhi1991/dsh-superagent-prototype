@@ -192,3 +192,46 @@ export async function stopBackground(ctx: Context, sessionId: string, reason: st
   if (agent) await stopSubagents(ctx, agent, keepInbox).catch((error: unknown) => { failures.push(error) })
   if (failures.length) throw new AggregateError(failures, `Stopping the background work of ${sessionId} failed`)
 }
+
+/**
+ * Verifies that the worker session, its shell jobs, and all descendant subagents are genuinely quiescent
+ * before destructive worktree operations (dehydrate/reclaim). Fails closed on unavailable descendant catalogs.
+ */
+export async function verifyBackgroundStopped(ctx: Context, sessionId: string): Promise<{ quiet: boolean; reason?: string }> {
+  const agent = ctx.agents.get(sessionId as SessionId)
+  if (agent && agent.status !== 'idle') {
+    return { quiet: false, reason: `worker agent ${sessionId} is still ${agent.status}` }
+  }
+  const jobs = runningJobs(ctx, sessionId)
+  if (jobs.length > 0) {
+    return { quiet: false, reason: `shell jobs still running: ${jobs.map(j => j.id).join(', ')}` }
+  }
+  const subagents = subagentsOf(ctx)
+  if (subagents) {
+    if ('listDescendants' in subagents) {
+      const descendants = await subagents.listDescendants(sessionId)
+      if (descendants.some(child => child.kind === 'diagnostic')) {
+        return { quiet: false, reason: 'descendant subagent catalog unavailable' }
+      }
+      const active = descendants.filter(child => {
+        if (child.mode === 'external') return true
+        const loaded = ctx.agents.get(child.id as SessionId)
+        return Boolean((loaded && loaded.status !== 'idle') || runningJobs(ctx, child.id).length > 0)
+      })
+      if (active.length > 0) {
+        return { quiet: false, reason: `subagents or child jobs still active: ${active.map(c => c.id).join(', ')}` }
+      }
+    } else {
+      const children = await subagents.listChildren(sessionId)
+      const active = children.filter(child => {
+        if (child.mode === 'external') return true
+        const loaded = ctx.agents.get(child.id as SessionId)
+        return Boolean((loaded && loaded.status !== 'idle') || runningJobs(ctx, child.id).length > 0)
+      })
+      if (active.length > 0) {
+        return { quiet: false, reason: `subagents or child jobs still active: ${active.map(c => c.id).join(', ')}` }
+      }
+    }
+  }
+  return { quiet: true }
+}

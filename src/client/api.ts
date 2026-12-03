@@ -138,3 +138,5 @@ export type PromptsView = ApiResponse<'GET prompts'>
 export type PromptConfig = PromptsView['defaults']
 export type ThreadFacts = TicketRow['threads'][number]
 export type Actor = TriggerRow['actor']
+export type WorkspacesView = ApiResponse<'GET workspaces'>
+export type WorkspaceItemView = WorkspacesView['items'][number]

@@ -11,7 +11,7 @@ import { SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInPart, buil
 import type { DroppedReply, HistoryView, Problem, PromptsView, SetupView, SourceStatusRow, SourceView, StateView, ThreadPageView,
   ThreadRow, TicketPageView,
   TicketRow, TicketStage,
-  TriggerRow } from '../../src/client/api.ts'
+  TriggerRow, WorkspacesView } from '../../src/client/api.ts'
 import { SETUP_FIELDS } from '../../src/deployment.ts'
 import { EvalConfigSchema, ExecutorConfigSchema, PolicyConfigSchema, SettingsSchema } from '../../src/policy.ts'
 import { SetupError, type SetupCode } from '../../src/setup.ts'
@@ -108,6 +108,7 @@ export interface PanelServer {
   opened: string[]
   dropped: DroppedReply[]
   failing: Extract<Problem, { kind: 'outgoing' }>['outgoing'][]
+  workspaces: WorkspacesView
 }
 export let server: PanelServer
 
@@ -248,6 +249,7 @@ function initial(): PanelServer {
   const defaults = { revision: 0, previousRevision: null, savedAt: '', source: 'defaults' }
   return {
     health: {}, down: false, pending: 0, opened: [], requests: [], misuse: [], queued: new Set(), dropped: [], failing: [],
+    workspaces: { summary: { totalTickets: 0, presentWorktrees: 0, reclaimedWorktrees: 0, totalWorktreeBytes: 0, totalSnapshots: 0, totalSnapshotBytes: 0 }, items: [] },
     setup: { machine: MACHINE, problem: null, feishuProblem: null,
       accounts: { repository: 'acme/widgets', agent: 'agent-bot', feishu: { appId: 'cli_bot', brand: 'feishu', botId: 'ou_bot',
         name: 'Widgets Bot' } } },
@@ -337,6 +339,30 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     if (!ticketOf(params.id)) return refuse(404, 'Ticket not found')
     server.tickets.open = []; server.person = server.person.filter(ticket => ticket.id !== params.id)
     return { stopped: true }
+  } },
+  'GET workspaces': { answer: () => server.workspaces },
+  'POST workspaces/refresh': { query: ['ticketId'], answer: () => server.workspaces },
+  'POST tickets/:id/workspace/reclaim': { body: true, answer: ({ params, body }) => {
+    const item = server.workspaces.items.find(row => row.ticketId === params.id)
+    if (!item) return refuse(404, 'Ticket not found')
+    if (body.expectedGeneration !== item.generation) return refuse(409, 'Workspace generation mismatch')
+    item.state = 'reclaiming'; item.generation += 1; item.actions.reclaim = false
+    return { operationId: `reclaim-${params.id}`, state: item.state, generation: item.generation }
+  } },
+  'POST tickets/:id/workspace/restore': { body: true, answer: ({ params, body }) => {
+    const item = server.workspaces.items.find(row => row.ticketId === params.id)
+    if (!item) return refuse(404, 'Ticket not found')
+    if (body.expectedGeneration !== item.generation) return refuse(409, 'Workspace generation mismatch')
+    item.state = 'restoring'; item.generation += 1; item.actions.restore = false
+    return { operationId: `restore-${params.id}`, state: item.state, generation: item.generation }
+  } },
+  'POST tickets/:id/workspace/snapshots/delete': { body: true, answer: ({ params, body }) => {
+    const item = server.workspaces.items.find(row => row.ticketId === params.id)
+    if (!item) return refuse(404, 'Ticket not found')
+    if (body.expectedGeneration !== item.generation) return refuse(409, 'Workspace generation mismatch')
+    item.generation += 1
+    item.redundantSnapshots = item.redundantSnapshots.filter(snap => snap.generation !== body.generation)
+    return { deleted: true, generation: item.generation }
   } },
   'POST executor/pause': { body: true, answer: ({ body }) => {
     server.settings = { ...server.settings, paused: body.paused }

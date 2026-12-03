@@ -1,0 +1,171 @@
+/** Managed Ticket worktree inventory and single-ticket manual dehydrate/restore controls. */
+import { useState, type ReactNode } from 'react'
+import { usePoll, type WorkspaceItemView, type WorkspacesView } from './api.ts'
+import { Button, DisclosureRow, Dot, Icon, Tag, type TagTone } from './controls.tsx'
+import { usePanel } from './provider.tsx'
+import { errorText, when } from './text.ts'
+import { ConfirmButton, Hint, KeyValues, LoadState, When } from './widgets.tsx'
+
+export function formatBytes(bytes: number): string {
+  if (bytes <= 0) return '0 B'
+  const units = ['B', 'KB', 'MB', 'GB']
+  let value = bytes, idx = 0
+  while (value >= 1024 && idx < units.length - 1) { value /= 1024; idx++ }
+  return `${idx === 0 ? value : value.toFixed(1)} ${units[idx]}`
+}
+
+function stateTone(state: WorkspaceItemView['state']): TagTone {
+  switch (state) {
+    case 'present': return 'info'
+    case 'reclaimed': return 'success'
+    case 'reclaiming': case 'restoring': return 'warning'
+    case 'broken': return 'danger'
+    default: return 'neutral'
+  }
+}
+
+function stateDot(state: WorkspaceItemView['state']): 'done' | 'ongoing' | 'warning' | 'error' | 'idle' {
+  switch (state) {
+    case 'present': return 'done'
+    case 'reclaimed': return 'idle'
+    case 'reclaiming': case 'restoring': return 'ongoing'
+    case 'broken': return 'error'
+    default: return 'idle'
+  }
+}
+
+function WorkspaceActions({ item, onChanged }: { item: WorkspaceItemView; onChanged: () => Promise<void> }) {
+  const { t, call } = usePanel()
+  const run = async (work: () => Promise<unknown>) => {
+    try {
+      await work()
+      await onChanged()
+    } catch (failure) {
+      if ((failure as { status?: number })?.status === 409) await onChanged().catch(() => {})
+      throw failure
+    }
+  }
+  return <div className="dt-row-actions">
+    {item.actions.reclaim && <ConfirmButton variant="outline" icon="trash" label={t('workspaceReclaim')}
+      title={t('workspaceReclaimTitle')} message={t('workspaceReclaimConfirm', { title: item.ticketTitle })}
+      onConfirm={() => run(() => call('POST tickets/:id/workspace/reclaim', { id: item.ticketId, body: { expectedGeneration: item.generation } }))} />}
+    {item.actions.restore && <ConfirmButton variant="outline" icon="refresh" label={t('workspaceRestore')}
+      title={t('workspaceRestoreTitle')} message={t('workspaceRestoreConfirm', { title: item.ticketTitle })}
+      onConfirm={() => run(() => call('POST tickets/:id/workspace/restore', { id: item.ticketId, body: { expectedGeneration: item.generation } }))} />}
+    {item.redundantSnapshots.map(snap => <ConfirmButton key={snap.generation} variant="outline" icon="trash"
+      label={t('workspaceDeleteSnapshot', { generation: String(snap.generation) })}
+      title={t('workspaceDeleteSnapshotTitle')}
+      message={t('workspaceDeleteSnapshotConfirm', { generation: String(snap.generation), size: formatBytes(snap.bundleBytes) })}
+      onConfirm={() => run(() => call('POST tickets/:id/workspace/snapshots/delete', {
+        id: item.ticketId,
+        body: { generation: snap.generation, expectedGeneration: item.generation },
+      }))} />)}
+  </div>
+}
+
+function WorkspaceMeta({ item }: { item: WorkspaceItemView }) {
+  const { t } = usePanel()
+  const paseoTag = item.paseo?.bound
+    ? item.paseo.ownership === 'adopted'
+      ? <Tag tone="warning">{t('workspacePaseoAdopted')}</Tag>
+      : item.paseo.archived
+        ? <Tag tone="neutral">{t('workspacePaseoArchived')}</Tag>
+        : <Tag tone="info">{t('workspacePaseoBound')}</Tag>
+    : null
+  return <>
+    <div className="dt-row-meta">
+      <Tag tone={stateTone(item.state)}>{t(`workspaceState.${item.state}`)}</Tag>
+      {item.directoryExists && <span>{formatBytes(item.directoryBytes)}</span>}
+      {item.recoveryMode && <Tag tone="outline">{t(`workspaceMode.${item.recoveryMode}`)}</Tag>}
+      {item.snapshotBytes > 0 && <span>{formatBytes(item.snapshotBytes)}</span>}
+      {item.snapshotUniqueCopy && <Tag tone="warning">{t('workspaceUniqueCopy')}</Tag>}
+      {paseoTag}
+      {item.probedAt && <When at={item.probedAt} />}
+    </div>
+    {item.probedAt && item.directoryExists && <Hint>{t('workspaceGitSummary', {
+      branch: item.branch ?? (item.detached ? 'HEAD (detached)' : '—'),
+      staged: String(item.stagedCount ?? 0),
+      unstaged: String(item.unstagedCount ?? 0),
+      untracked: String(item.untrackedCount ?? 0),
+    })}</Hint>}
+    {item.blockers.length > 0 && <Hint>{t('workspaceBlockers', { reasons: item.blockers.join(', ') })}</Hint>}
+    {item.lastError && <p className="dt-banner dt-danger dt-mono">{item.lastError}</p>}
+  </>
+}
+
+function WorkspacesBody() {
+  const { t, call, navigate, notify } = usePanel()
+  const { data, error, reload } = usePoll(() => call('GET workspaces'), [])
+  const [refreshing, setRefreshing] = useState(false)
+  const refresh = async () => {
+    setRefreshing(true)
+    try { await call('POST workspaces/refresh'); await reload() } catch (failure) { notify(errorText(failure)) }
+    finally { setRefreshing(false) }
+  }
+  const summary: WorkspacesView['summary'] | undefined = data?.summary
+  return <div className="dt-disclosure-body">
+    <div className="dt-row-meta">
+      {summary && <span>{t('workspaceStorageSummary', {
+        worktrees: String(summary.presentWorktrees),
+        worktreeSize: formatBytes(summary.totalWorktreeBytes),
+        snapshots: String(summary.totalSnapshots),
+        snapshotSize: formatBytes(summary.totalSnapshotBytes),
+      })}</span>}
+      {summary?.lastProbedAt && <span>{t('workspaceLastProbed')} · {when(summary.lastProbedAt, t('lang'))}</span>}
+      <Button variant="outline" size="sm" icon={<Icon name="refresh" size={14} />} disabled={refreshing} onClick={() => { void refresh() }}>
+        {refreshing ? t('workspaceRefreshing') : t('workspaceRefresh')}
+      </Button>
+    </div>
+    {summary && !summary.lastProbedAt && <Hint>{t('workspaceUnprobed')}</Hint>}
+    <LoadState error={error} loading={!data} />
+    {data && (data.items.length ? <ul className="dt-list">{data.items.map(item => <li key={item.ticketId} className="dt-row">
+      <Dot state={stateDot(item.state)} label={t(`workspaceState.${item.state}`)} />
+      <div className="dt-row-main">
+        <div className="dt-row-title">
+          <button type="button" className="dt-open" onClick={() => navigate({ page: 'execution', id: item.ticketId })}>{item.ticketTitle}</button>
+        </div>
+        <WorkspaceMeta item={item} />
+      </div>
+      <WorkspaceActions item={item} onChanged={reload} />
+    </li>)}</ul> : <Hint>{t('none')}</Hint>)}
+  </div>
+}
+
+/** Lazy-loaded disclosure row mounted on the Execution page so Overview and initial Ticket polls stay subprocess-free. */
+export function WorkspacesSection() {
+  const { t } = usePanel()
+  const [open, setOpen] = useState(false)
+  return <div className="dt-details">
+    <DisclosureRow icon={<Icon name="inbox" />} title={t('workspaceStorage')} open={open} onToggle={() => setOpen(!open)}>
+      {open && <WorkspacesBody />}
+    </DisclosureRow>
+  </div>
+}
+
+/** Per-ticket workspace lifecycle disclosure row rendered inside TicketPage's `.dt-details` block. */
+export function TicketWorkspaceDetails({ workspace, onChanged }: { workspace: WorkspaceItemView; onChanged: () => Promise<void> }) {
+  const { t, call, notify } = usePanel()
+  const [open, setOpen] = useState(false)
+  const [refreshing, setRefreshing] = useState(false)
+  const refresh = async () => {
+    setRefreshing(true)
+    try { await call('POST workspaces/refresh', { query: { ticketId: workspace.ticketId } }); await onChanged() } catch (failure) { notify(errorText(failure)) }
+    finally { setRefreshing(false) }
+  }
+  return <DisclosureRow icon={<Icon name="inbox" />} title={<>{t('workspaceStorage')} · {t(`workspaceState.${workspace.state}`)}</>}
+    open={open} onToggle={() => setOpen(!open)}>
+    <div className="dt-disclosure-body">
+      <WorkspaceMeta item={workspace} />
+      <KeyValues rows={[
+        [t('executionDirectory'), <span className="dt-mono">{workspace.directory}</span>],
+        ...workspace.managedRepo ? [['Repo', <span className="dt-mono">{workspace.managedRepo}</span>] as [string, ReactNode]] : [],
+      ]} />
+      <div className="dt-row-meta">
+        <Button variant="outline" size="sm" icon={<Icon name="refresh" size={14} />} disabled={refreshing} onClick={() => { void refresh() }}>
+          {refreshing ? t('workspaceRefreshing') : t('workspaceRefresh')}
+        </Button>
+        <WorkspaceActions item={workspace} onChanged={onChanged} />
+      </div>
+    </div>
+  </DisclosureRow>
+}

@@ -335,6 +335,10 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/role-models.ts` | Resolves the Eval and Executor models, and seeds a new Session with its role's model |
 | `src/app/assessment.ts` | The MasterAssessor, the assessment schema and the window `orchestrator_eval` answers |
 | `src/app/execution-environment.ts` | The execution environment: its variables, a Ticket's values, the directory root and the lines of the prompt section, which `src/app/prompts.ts` fills into its template |
+| `src/app/workspace-model.ts` | Persisted and panel view types for Ticket worktree lifecycle, immutable recovery plans, snapshots and Paseo archival observations |
+| `src/app/workspace-store.ts` | Isolated SQLite table DDL and 3-method repository (`get`, `byState`, `save`) sharing `Store`'s connection |
+| `src/app/workspace-http.ts` | Isolated management HTTP handlers and error-status mapping mounted into `http.ts` |
+| `src/app/workspaces.ts` | `Workspaces`: single-writer lifecycle manager for Ticket worktrees, crash reconciliation, single-ticket dehydrate/rehydrate and Paseo archival coordination |
 | `src/app/source-context.ts` | `sourceContextOf`: each Source kind's `SourceContext` |
 | `src/app/links.ts` | `sourceLink`, the page of a Trigger's message, and `candidateCard` |
 | `src/app/cards.ts` | Compact cards of Triggers, Tickets, Threads and Decisions for models, the closed set of ticket card states `TICKET_STATES`, and `textPage` |
@@ -351,7 +355,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/views/sources.ts` | The Source status: each Source instance's state, its last day's counts, and what it filtered and dropped in that day |
 | `src/app/views/settings.ts` | The settings page's view: each block with its revision, each Source's settings with its kind's form, and the execution environment |
 | `src/app/views/overview.ts` | The overview: Tickets that need a person, problems, the last day's flow and the Executor's load |
-| `src/executor/paseo.ts` | Stops the optional persistent Paseo delegate when its Ticket or runtime stops |
+| `src/executor/paseo.ts` | Stops, observes and archives the optional persistent Paseo delegate when its Ticket, workspace or runtime changes state |
+| `src/executor/git-snapshot.ts` | Deterministic Git worktree ownership verification, admission checks, dual-tree snapshot bundling, safe removal and three-mode rehydration |
 | `src/executor/dsh.ts` | The DshExecutor, `WorkerSlots`, `ticketExecution`, `inputMessage` and `mandateInstructions` |
 | `src/executor/background.ts` | A worker's background work in DeepSeek Harness, the shell jobs its Session owns (`ctx.jobs`) and its subagents (`ctx.subagents`): `runningJobs`, `untilQuiet`, `killJobs`, `collectJobs`, `stopSubagents`, `stopBackground`, `until`, and `cancelled`, the workers whose turn a stop of their subagents cancelled |
 | `src/infra/commands.ts` | `Commands`, the CLI transport: `run`; `api` and `pages`, limited to the configured repository and validated; `lark` as the bot; `git`. `CliError` carries the code a command's output reports, such as a GitHub HTTP status, and a command that prints nothing fails with how it ended, never with its arguments; `validItems` skips and counts the malformed items of a list |
@@ -390,6 +395,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/overview.tsx` | The overview |
 | `src/client/source.tsx`, `trigger.tsx`, `eval.tsx`, `execution.tsx` | One file per stage: its status, and its settings where it has some |
 | `src/client/thread.tsx`, `ticket.tsx` | The record pages: a Thread with its timeline, and a Ticket with its authorization, Inputs and Assignments |
+| `src/client/workspaces.tsx` | Lazy-loaded Execution worktree storage inventory and per-Ticket dehydrate/rehydrate controls |
 | `src/client/settings.tsx` | The Settings tab: the group navigation and the group on screen |
 | `src/client/settings-kit.tsx` | The building blocks of settings blocks: the settings the stage groups share, `useBlockDraft`, the fields, among them a Source kind's, and the history of saves |
 | `src/client/prompts.tsx` | The Prompts settings: the page owns the view it read and its editor the draft, and the Edit, Full prompt and History tabs render from them; a built-in part's editor shows a changed default and keeps or drops the override |
@@ -413,7 +419,9 @@ Some generic modules still refer directly to GitHub or Feishu:
 
 | Test | Covers |
 | --- | --- |
-| `tests/paseo.spec.ts` | Persistent workspace/agent binding, request deduplication and uncertain-launch recovery |
+| `tests/paseo.spec.ts` | Persistent workspace/agent binding, request deduplication, archive/unarchive recovery and uncertain-launch recovery |
+| `tests/git-snapshot.spec.ts` | Git worktree ownership checks, admission blockers, dual-tree snapshot round-trips, branch conflict and untracked overlay conflict handling |
+| `tests/workspaces.spec.ts` | `Workspaces` single-ticket reclaim/rehydrate orchestration, startup crash reconciliation, snapshot integrity blocking and Paseo archive ordering |
 | `tests/core-engine.spec.ts` | Domain rules on in-memory repositories: receiving, Eval, fan-out, resume and stop, interrupted Assignments, the pause, Policy changes, reports and outcomes, attaching, replies, failed deliveries and dismissed problems |
 | `tests/stage.spec.ts` | The Ticket stages, row by row |
 | `tests/policy.spec.ts` | Source scope, the gate, the admission table, Mandate revalidation, the Policy version, settings migrations and assessment outcomes |
@@ -477,6 +485,7 @@ One SQLite file, `<stateDir>/orchestrator.sqlite`, which only the Store opens.
 | `decision` | Decisions, by Thread | Engine |
 | `effect` | The effect queue: per kind and key, the payload, its order, failed attempts with the last error, and when it is due | Effects; the schema 11 migration queues what earlier versions kept for the main Session |
 | `outbox` | The receipt of each message for a Channel, by id, with the Ticket it is for and its `status`, `pending`, `sent` or `dropped`, kept so an id is never queued twice; for a dropped message, when and why, as the generated column `dropped`, its time, and a reason code. A message that waits has a `reply` effect, which holds its attempts | The Outbox |
+| `workspace_lifecycle` | Per-Ticket worktree lifecycle state, generation, committed recovery plan, snapshot history and cached Git/Paseo probe | Workspaces |
 | `kv` | Every other record, by key | The part that names it |
 
 A generated column is computed from its row's JSON and is empty outside its set, and each has an index over its set, so a pass reads only active work. A database that predates a column gets it when the Store opens it.

@@ -17,8 +17,8 @@ import type { Sessions } from '../app/sessions.ts'
 import { WorktreeNameSchema } from '../app/assessment.ts'
 import { resultRelay } from '../app/notices.ts'
 import type { HealthEntry } from '../infra/health.ts'
-import { stopPaseoAgent } from './paseo.ts'
-import { cancelled, collectJob, killJobs, runningJobs, stopBackground, stopSubagents, until, untilQuiet } from './background.ts'
+import { hasActivePaseoBinding, stopPaseoAgent } from './paseo.ts'
+import { cancelled, collectJob, killJobs, runningJobs, stopBackground, stopSubagents, until, untilQuiet, verifyBackgroundStopped } from './background.ts'
 
 const now = (): string => new Date().toISOString()
 /** Returns the worker session ID (`worker-<ticketId>`) for a ticket. */
@@ -72,6 +72,11 @@ export interface ExecutorHost {
   readonly lifetime: AbortSignal
   /** Session manager for worker sessions and for relaying worker reports to the main Session. */
   readonly sessions: Pick<Sessions, 'ensure' | 'prompt' | 'promptedId' | 'relay' | 'holds'>
+  /** Optional narrow directory-preparation seam injected by the environment layer. */
+  readonly workspaces?: {
+    ensureReady(ticket: Ticket, prepare: () => Promise<void>): Promise<void>
+    isPermanentError?(error: unknown): boolean
+  }
   closing(): boolean
   /** Whether processing is paused, which holds launches and input deliveries. */
   paused(): boolean
@@ -197,6 +202,8 @@ export class WorkerSlots {
   }
   /** Releases `ticketId`'s starting slot once its worker session is running or the launch/wake attempt has ended. */
   free(ticketId: string): void { this.starting.delete(ticketId) }
+  /** True when `ticketId` currently holds a startup slot reservation. */
+  holds(ticketId: string): boolean { return this.starting.has(ticketId) }
 }
 
 /**
@@ -311,6 +318,10 @@ export class DshExecutor implements Executor {
         }
         const input = ticket.inputs.find(item => item.id === inputId)
         try {
+          // Ensure the workspace directory is materialized/rehydrated before recreating or delivering to a worker session.
+          if (this.host.workspaces) {
+            await this.host.workspaces.ensureReady(ticket, () => this.prepareDirectory(ticket))
+          }
           // Recreate the worker session if it was externally deleted.
           if (!this.host.context.agents.get(sessionId as SessionId)) {
             await this.host.sessions.ensure(sessionId, ticket.execution?.directory ?? '', ticket.title, 'worker')
@@ -321,6 +332,8 @@ export class DshExecutor implements Executor {
           const current = this.host.store.tickets.get(ticketId)
           if (!current || !liveTicket(current) || runningAssignment(current)?.id !== assignment.id) return
           this.host.engine.deliveryFailed(ticketId, assignment.id, String(error))
+          // Deterministic workspace errors pause delivery cleanly instead of spinning effect retries.
+          if (this.host.workspaces?.isPermanentError?.(error)) return
           throw error
         }
         this.host.engine.inputsDelivered(ticketId, assignment.id, [inputId])
@@ -386,17 +399,37 @@ export class DshExecutor implements Executor {
     const stopping = this.stopping.get(ticketId)
     if (stopping) await until(stopping, this.host.lifetime)
   }
+  /** Quiesces and strictly verifies that worker turn, slots, shell jobs, and all descendant sessions/jobs are idle. */
+  async quiesceTicket(ticketId: string, reason: string): Promise<void> {
+    if (this.slots.holds(ticketId)) throw new Error(`Ticket ${ticketId} holds an active worker startup slot`)
+    const sessionId = workerSessionId(ticketId)
+    this.settling.get(ticketId)?.abort()
+    this.left.get(ticketId)?.collect.abort(); this.left.delete(ticketId); this.personal.delete(ticketId)
+    const agent = this.host.context.agents.get(sessionId as SessionId)
+    if (agent && agent.status !== 'idle') {
+      agent.cancel({ kind: 'user' }, { keepInbox: false })
+      await until(agent.whenIdle(), undefined, 10_000)
+    }
+    await stopBackground(this.host.context, sessionId, reason, false)
+    await this.stopped(ticketId)
+    const verified = await verifyBackgroundStopped(this.host.context, sessionId)
+    if (!verified.quiet || this.slots.holds(ticketId) || this.settling.has(ticketId) || this.stopping.has(ticketId)) {
+      throw new Error(`Ticket ${ticketId} writers did not settle cleanly: ${verified.reason ?? 'still busy'}`)
+    }
+  }
   /**
    * On a host stop, for a bounded time: stop each loaded worker's background work, keeping its inbox; then end the collecting
    * of the jobs left to a person, which were killed, and cancel a worker turn that started meanwhile, keeping its inbox.
    */
   async shutdown(): Promise<void> {
-    const agents = this.host.store.tickets.list().map(ticket => this.host.context.agents.get(workerSessionId(ticket.id) as SessionId))
+    const tickets = this.host.store.tickets.list()
+    const agents = tickets.map(ticket => this.host.context.agents.get(workerSessionId(ticket.id) as SessionId))
       .filter((agent): agent is Agent => agent !== undefined)
+    const paseoTargets = tickets.filter(ticket => liveTicket(ticket) || hasActivePaseoBinding(this.host.machine.stateDir, ticket.id))
     const stop = async () => {
       const stops = await Promise.allSettled([
         ...agents.map(agent => stopBackground(this.host.context, agent.id, 'dsh-superagent stopped', true)),
-        ...this.host.store.tickets.list().map(ticket => stopPaseoAgent(this.host.machine.stateDir, ticket.id)),
+        ...paseoTargets.map(ticket => stopPaseoAgent(this.host.machine.stateDir, ticket.id)),
       ])
       for (const { collect } of this.left.values()) collect.abort()
       const running = agents.filter(agent => agent.status !== 'idle')
@@ -438,8 +471,15 @@ export class DshExecutor implements Executor {
     const source = sourceTrigger(this.host, ticket)
     const workspace = ticket.execution?.directory ?? ''
     if (!current()) return
-    // Prepare the workspace directory once; an existing directory counts as already prepared, including worktrees created before `prepare` commands existed.
-    if (!await stat(workspace).then(() => true, () => false)) {
+    // Prepare or deterministically rehydrate the workspace directory before starting/resuming the worker Session.
+    if (this.host.workspaces) {
+      await this.host.workspaces.ensureReady(ticket, () => this.prepareDirectory(ticket))
+        .catch((error: unknown) => {
+          if (error instanceof PrepareFailed) throw error
+          throw new PrepareFailed(error instanceof Error ? error.message : String(error))
+        })
+      if (!current()) return
+    } else if (!await stat(workspace).then(() => true, () => false)) {
       await this.prepareDirectory(ticket)
       if (!current()) return
     }
