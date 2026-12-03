@@ -107,7 +107,6 @@ function WorkspaceMeta({ item }: { item: WorkspaceItemView }) {
       {item.snapshotBytes > 0 && <span>{formatBytes(item.snapshotBytes)}</span>}
       {item.snapshotUniqueCopy && <Tag tone="warning">{t('workspaceUniqueCopy')}</Tag>}
       {paseoTag}
-      {item.probedAt && <When at={item.probedAt} />}
     </div>
     {item.probedAt && item.directoryExists && <Hint>{t('workspaceGitSummary', {
       branch: item.branch ?? (item.detached ? 'HEAD (detached)' : '—'),
@@ -191,6 +190,7 @@ export function TicketWorkspaceDetails({ workspace, onChanged }: { workspace: Wo
       <KeyValues rows={[
         [t('executionDirectory'), <span className="dt-mono">{workspace.directory}</span>],
         ...workspace.managedRepo ? [['Repo', <span className="dt-mono">{workspace.managedRepo}</span>] as [string, ReactNode]] : [],
+        ...workspace.probedAt ? [[t('workspaceLastProbed'), <When at={workspace.probedAt} />] as [string, ReactNode]] : [],
       ]} />
       <div className="dt-row-meta">
         <Button variant="outline" size="sm" icon={<Icon name="refresh" size={14} />} disabled={refreshing} onClick={() => { void refresh() }}>
