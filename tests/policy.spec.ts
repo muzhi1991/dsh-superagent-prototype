@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { SettingsSchema, assessmentOutcome, policyEffects, settingsPolicy, policyVersion, allowedSender, anyoneAllowed, type Settings } from '../src/policy.ts'
+import { SettingsSchema, assessmentOutcome, policyEffects, settingsPolicy, policyVersion, classifySender, allowedSender, anyoneAllowed, type Settings } from '../src/policy.ts'
 import type { MandateBasis } from '../src/core/index.ts'
 import { migrateSettings } from '../src/app/migration.ts'
 import { SourceRegistry } from '../src/sources/registry.ts'
@@ -485,11 +485,20 @@ describe('bots and events without a sender', () => {
   })
 })
 
-it('admits a source-verified task delegate explicitly without converting it into a human', () => {
-  const t = feishu({ human: false, delegated: true })
-  expect(policy.gate(t, thread(), [])).toMatchObject({ admissible: true, strength: 'explicit' })
-  expect(t.human).toBe(false)
-  expect(policy.gate({ ...t, delegated: false }, thread(), [])).toMatchObject({ admissible: false })
-  const revoked = setup(SettingsSchema.parse({ ...base, policy: { ...base.policy, sources: { feishu: { allowed: [] } } } })).policy
-  expect(revoked.gate(t, thread(), [])).not.toMatchObject({ strength: 'explicit' })
+it('uses the authenticated MCP allowlist for human intake and the existing bot policy for other clients', () => {
+  const settings = SettingsSchema.parse({ policy: { sources: { mcp: {
+    allowed: [{ id: 'Owner' }], bots: [{ id: 'Owner' }, { id: 'observer' }],
+  } } }, eval: { mode: 'observe' } })
+  const policy = setup(settings).policy
+  const incoming = (id: string) => classifySender(settings, feishu({ source: 'mcp', actor: { source: 'mcp', id }, addressed: 'direct' }))
+  const owner = incoming('Owner')
+  expect(owner.human).toBe(true)
+  expect(policy.gate(owner, thread(), [])).toMatchObject({ strength: 'explicit' })
+  expect(incoming('observer').human).toBe(false)
+  expect(policy.gate(incoming('observer'), thread(), [])).toMatchObject({ strength: 'inferred' })
+  expect(incoming('owner').human).toBe(false)
+  expect(policy.gate(incoming('owner'), thread(), [])).toEqual({ admissible: false, reason: 'not_human' })
+  settings.policy.sources.mcp!.allowed = []
+  expect(incoming('Owner').human).toBe(false)
+  expect(policy.gate(incoming('Owner'), thread(), [])).toMatchObject({ strength: 'inferred' })
 })

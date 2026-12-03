@@ -4,7 +4,7 @@ import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import type { Trigger } from '../core/index.ts'
-export interface Message { id: string; conversationId: string; sequence: number; at: string; from: string; bot: boolean; text: string; clientMessageId?: string; delegated?: boolean }
+export interface Message { id: string; conversationId: string; sequence: number; at: string; from: string; bot: boolean; text: string; clientMessageId?: string }
 export const digest = (...parts: string[]) => createHash('sha256').update(JSON.stringify(parts)).digest('hex')
 /** Owns durable conversations, ordered messages and the retryable intake queue. */
 export class McpStore {
@@ -34,15 +34,18 @@ export class McpStore {
     this.db.prepare('INSERT INTO messages(id,conversation,body,pending) VALUES (?,?,?,?)').run(message.id, message.conversationId, JSON.stringify(message), Number(pending))
   }
   page(id: string, after = 0, limit = 50) {
-    const rows = this.db.prepare('SELECT seq,body FROM messages WHERE conversation=? AND seq>? ORDER BY seq LIMIT ?').all(id, after, limit + 1)
+    const rows = this.db.prepare("SELECT seq,json_remove(body,'$.delegated') AS body FROM messages WHERE conversation=? AND seq>? ORDER BY seq LIMIT ?").all(id, after, limit + 1)
     const messages = rows.slice(0, limit).map(r => ({ ...JSON.parse(String(r.body)), sequence: Number(r.seq) }) as Message)
     return { messages, nextCursor: messages.at(-1)?.sequence ?? after, hasMore: rows.length > limit }
   }
   pending(): Message[] { return this.db.prepare('SELECT seq,body FROM messages WHERE pending=1 ORDER BY seq').all().map(r => ({ ...JSON.parse(String(r.body)), sequence: Number(r.seq) })) }
-  delivered(id: string) { this.db.prepare('UPDATE messages SET pending=0 WHERE id=?').run(id) }
+  delivered(id: string, human: boolean) {
+    this.db.prepare("UPDATE messages SET pending=0,body=json_set(json_remove(body,'$.delegated'),'$.bot',json(?)) WHERE id=?")
+      .run(human ? 'false' : 'true', id)
+  }
 }
 export function mcpTrigger(m: Message): Trigger {
-  return { id: m.id, source: 'mcp', threads: [{ source: 'mcp', id: m.conversationId }], actor: { source: 'mcp', id: m.from }, human: false, replyable: true, ...(m.delegated ? { delegated: true } : {}),
+  return { id: m.id, source: 'mcp', threads: [{ source: 'mcp', id: m.conversationId }], actor: { source: 'mcp', id: m.from }, human: !m.bot, replyable: true,
     addressed: 'direct', at: m.at, text: m.text, meta: { conversationId: m.conversationId },
     channel: { source: 'mcp', thread: `mcp:${m.conversationId}`, address: { conversation: m.conversationId } } }
 }

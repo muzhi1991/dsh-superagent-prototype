@@ -134,7 +134,7 @@ export class Settings {
     const value = block === 'pause' ? { paused: settings.paused } : block === 'policy' || block === 'eval' || block === 'executor' ? settings[block]
       : instance ? { enabled: instance.enabled, config: instance.config } : undefined
     if (value === undefined) throw new UserError('unknownBlock', { block })
-    const safe = block === 'source:mcp' && instance ? { enabled: instance.enabled, config: { ...instance.config, accounts: (instance.config.accounts as { id: string; delegateTasks: boolean }[] ?? []).map(a => ({ id: a.id, delegateTasks: a.delegateTasks, token: '[redacted]' })) } } : value
+    const safe = block === 'source:mcp' && instance ? { enabled: instance.enabled, config: { ...instance.config, accounts: (instance.config.accounts as { id: string }[] ?? []).map(a => ({ id: a.id, token: '[redacted]' })) } } : value
     return { block, revision: store.blockRevision(block as SettingsSave), value: safe }
   }
   /**

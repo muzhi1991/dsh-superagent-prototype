@@ -116,13 +116,19 @@ export const POLICY_REVISION = 'mandate-v3'
 export function policyVersion(settings: Settings): string {
   return key(POLICY_REVISION, JSON.stringify({ rules: settings.policy.rules, mode: settings.eval.mode, sources: settings.policy.sources }))
 }
+// MCP tokens identify exact, case-sensitive principal IDs.
+const matchesSender = (actor: ActorRef, id: string) => actor.source === 'mcp' ? actor.id === id : sameName(actor.id, id)
 export function allowedSender(settings: Settings, actor: ActorRef): z.infer<typeof AllowedSchema> | undefined {
-  return settings.policy.sources[actor.source]?.allowed.find(entry => sameName(entry.id, actor.id))
+  return settings.policy.sources[actor.source]?.allowed.find(entry => matchesSender(actor, entry.id))
 }
 /** Look up `actor` in the Source's `bots` policy list (validated by the Source's kind), whose messages are admitted as inferred candidates at most. */
 export function listedBot(settings: Settings, actor: ActorRef): z.infer<typeof AllowedSchema> | undefined {
   const bots = z.array(AllowedSchema).catch([]).parse(settings.policy.sources[actor.source]?.bots ?? [])
-  return bots.find(entry => sameName(entry.id, actor.id))
+  return bots.find(entry => matchesSender(actor, entry.id))
+}
+export function classifySender(settings: Settings, trigger: Trigger): Trigger {
+  if (trigger.source === 'mcp') return { ...trigger, human: !!allowedSender(settings, trigger.actor) }
+  return listedBot(settings, trigger.actor) ? { ...trigger, human: false } : trigger
 }
 export const anyoneAllowed = (settings: Settings): boolean => Object.values(settings.policy.sources).some(part => part.allowed.length > 0)
 const senderName = (entry: z.infer<typeof AllowedSchema>): string => entry.name || entry.id
@@ -189,7 +195,7 @@ export function settingsPolicy(settings: Settings, sources: SourceScope): Policy
   return {
     version, paused: settings.paused, evalTimeoutMs: settings.eval.timeoutSeconds * 1000,
     gate(trigger: Trigger, thread, tickets) {
-      if (!trigger.human && !trigger.delegated) return machineGate(trigger)
+      if (!trigger.human) return machineGate(trigger)
       const allowed = allowedSender(settings, trigger.actor)
       const scope = listened(sources, trigger.source, trigger.meta)
       const row = scope.listened ? scope.row : undefined

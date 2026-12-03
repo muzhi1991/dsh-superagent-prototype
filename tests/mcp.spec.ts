@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { ResourceUpdatedNotificationSchema } from '@modelcontextprotocol/sdk/types.js'
+import { classifySender, SettingsSchema } from '../src/policy.ts'
 import { McpStore, mcpTrigger } from '../src/sources/mcp-store.ts'
 import { listenMcp } from '../src/sources/mcp-server.ts'
 test('MCP HTTP send, isolated resources, subscription, deduplication and restart persistence', async () => {
@@ -24,7 +25,9 @@ test('MCP HTTP send, isolated resources, subscription, deduplication and restart
     const value = JSON.parse((sent.content as { text: string }[])[0]!.text)
     await a.callTool({ name: 'message_send', arguments: { clientMessageId: 'first', text: 'hello' } })
     expect(store.page(value.conversationId).messages).toHaveLength(1)
-    expect(mcpTrigger(store.pending()[0]!).human).toBe(false)
+    const settings = SettingsSchema.parse({ policy: { sources: { mcp: { allowed: [{ id: 'a' }], bots: [{ id: 'a' }] } } } })
+    const intake = classifySender(settings, mcpTrigger(store.pending()[0]!))
+    expect(intake).toMatchObject({ actor: { id: 'a' }, human: true })
     expect((await a.callTool({ name: 'message_send', arguments: { clientMessageId: 'first', text: 'changed' } })).isError).toBe(true)
     expect((await b.callTool({ name: 'read_messages', arguments: { conversationId: value.conversationId } })).isError).toBe(true)
     await expect(b.subscribeResource({ uri: value.resourceUri })).rejects.toThrow()
@@ -40,7 +43,8 @@ test('MCP HTTP send, isolated resources, subscription, deduplication and restart
     expect(store.page(value.conversationId, cursor).messages[0]!.text).toBe('reply')
     store.close(); store = new McpStore(dir)
     expect(store.pending()).toHaveLength(1)
-    store.delivered(store.pending()[0]!.id)
+    store.delivered(intake.id, intake.human)
+    expect(store.page(value.conversationId).messages.map(m => m.bot)).toEqual([false, true])
     expect(store.pending()).toHaveLength(0)
     expect(store.page(value.conversationId).messages).toHaveLength(2)
     expect((await fetch(url)).status).toBe(401)
@@ -49,8 +53,11 @@ test('MCP HTTP send, isolated resources, subscription, deduplication and restart
 
 test('settings credentials validate token strength and unique identities', async () => {
   const { McpConfig } = await import('../src/sources/mcp.ts')
-  const account = { id: 'client', token: 'a'.repeat(64), delegateTasks: true }
+  const account = { id: 'client', token: 'a'.repeat(64) }
   expect(McpConfig.parse({ accounts: [account] }).accounts).toEqual([account])
+  for (const delegateTasks of [false, true]) {
+    expect(McpConfig.parse({ accounts: [{ ...account, delegateTasks }] }).accounts).toEqual([account])
+  }
   expect(McpConfig.parse({ accounts: [] }).accounts).toEqual([])
   expect(() => McpConfig.parse({ accounts: [{ ...account, token: 'short' }] })).toThrow()
   expect(() => McpConfig.parse({ accounts: [account, { ...account, token: 'b'.repeat(64) }] })).toThrow()

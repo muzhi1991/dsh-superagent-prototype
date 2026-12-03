@@ -6,7 +6,7 @@ import { SubscribeRequestSchema, UnsubscribeRequestSchema } from '@modelcontextp
 import { z } from 'zod'
 import { digest, McpStore } from './mcp-store.ts'
 export const resourceUri = (id: string) => `superagent://conversations/${id}/messages`
-export async function listenMcp(store: McpStore, options: { host: string; port: number; accounts: { id: string; token: string; delegateTasks?: boolean }[]; receive: () => Promise<void> }) {
+export async function listenMcp(store: McpStore, options: { host: string; port: number; accounts: { id: string; token: string }[]; receive: () => Promise<void> }) {
   const recipients = new Map<string, StreamableHTTPServerTransport>()
   const rates = new Map<string, { at: number; count: number }>()
   const sessions = new Map<string, { owner: string; transport: StreamableHTTPServerTransport; server: McpServer; subscriptions: Set<string> }>()
@@ -54,7 +54,7 @@ export async function listenMcp(store: McpStore, options: { host: string; port: 
         const recipient = recipients.get(id)
         if (recipient && recipient !== transport) throw new Error('Conversation belongs to another live MCP session')
         const messageId = digest(owner, id, clientMessageId)
-        store.put({ id: messageId, conversationId: id, at: new Date().toISOString(), from: owner, bot: true, text, clientMessageId, ...(options.accounts.find(a => a.id === owner)?.delegateTasks ? { delegated: true } : {}) }, true)
+        store.put({ id: messageId, conversationId: id, at: new Date().toISOString(), from: owner, bot: true, text, clientMessageId }, true)
         recipients.set(id, transport)
         // Intake is retried by the source loop if it is temporarily unavailable.
         void options.receive().catch(() => {})

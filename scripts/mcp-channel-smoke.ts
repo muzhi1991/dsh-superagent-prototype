@@ -17,7 +17,7 @@ const server = await listenMcp(store, { host: '127.0.0.1', port: Number(process.
     const timer = setTimeout(async () => {
       const reply = { id: `out:${m.id}`, text: `[isolated DSH channel fixture] ${m.text}` }
       store.put({ ...reply, conversationId: m.conversationId, from: 'superagent', bot: true, at: new Date().toISOString() })
-      store.delivered(m.id)
+      store.delivered(m.id, false)
       await server.notify(m.conversationId, reply)
       timers.delete(timer)
     }, m.text.startsWith('slow:') ? 5000 : 500)

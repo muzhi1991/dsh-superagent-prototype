@@ -26,12 +26,10 @@ export interface Trigger {
   /** Every thread the trigger belongs to; the first (`threads[0]`) is the primary thread that hosts its evaluation. */
   threads: ThreadRef[]
   actor: ActorRef
-  /** Source-declared: the event was written by a person rather than a bot, CI, or this agent. */
+  /** The sender is treated as a person. For MCP this follows the authenticated principal’s membership in the source allowlist. */
   human: boolean
-  /** Source-declared conversational agent message; permits an answer, never human approval. */
+  /** The source supports conversational replies. This flag alone grants no human authority. */
   replyable?: boolean
-  /** Trusted source credential may relay explicit work authorization, not human approvals. */
-  delegated?: boolean
   /** Source-declared: the sender addressed the agent, by mentioning it or in a direct message to it. */
   addressed?: 'mention' | 'direct'
   at: string

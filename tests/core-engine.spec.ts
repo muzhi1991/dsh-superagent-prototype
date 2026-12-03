@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import { classifySender, SettingsSchema } from '../src/policy.ts'
 import { Engine, MemoryRepositories, UserError, followupOwners, key, runningAssignment, ticketOutcome, ticketStage,
   waitsForPerson } from '../src/core/index.ts'
 import type { Assessor, Assignment, Candidate, EngineOptions, Executor, OutboundMessage, Outcome, Policy, Ticket, Trigger } from '../src/core/index.ts'
@@ -1379,6 +1380,21 @@ describe('final review: close times', () => {
   })
 })
 describe('model-surface review', () => {
+  it('wakes a completed ticket when the Router attaches a follow-up from an allowlisted MCP client', () => {
+    const h = harness()
+    const ticketId = accepted(h).ticketId!
+    h.engine.report(ticketId, { state: 'ready', summary: 'Done' })
+    const settings = SettingsSchema.parse({ policy: { sources: { mcp: {
+      allowed: [{ id: 'owner' }], bots: [{ id: 'owner' }, { id: 'observer' }],
+    } } } })
+    for (const [id, from] of [['2', 'observer'], ['3', 'owner']] as const) {
+      h.tick(1)
+      h.engine.receive(classifySender(settings, trigger(id, { source: 'mcp', human: false,
+        actor: { source: 'mcp', id: from }, threads: [{ source: 'mcp', id: from }], addressed: 'direct' })))
+      h.engine.attach(ticketId, id)
+      expect(!!h.repo.tickets.get(ticketId)!.ended).toBe(from === 'observer')
+    }
+  })
   it('resumes an ended ticket only on a person\'s message, not on a bot\'s that is attached to it', () => {
     const h = harness()
     const ticketId = accepted(h).ticketId!
