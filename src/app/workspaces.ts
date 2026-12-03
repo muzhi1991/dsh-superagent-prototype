@@ -33,6 +33,7 @@ import type {
   SnapshotHistoryEntry,
   WorkspaceBrokenReason,
   WorkspaceItemView,
+  WorkspaceProbe,
   WorkspaceRecord,
   WorkspaceState,
   WorkspacesView,
@@ -470,8 +471,7 @@ export class Workspaces {
       if (record.paseoBarrierOpId) {
         await this.releasePaseoBarrier(ticket.id, record.paseoBarrierOpId, false)
       }
-      const branch = await readWorktreeBranch(directory).catch(() => null)
-      const paseo = await this.observePaseo(ticket.id)
+      const { branch, probe } = await this.probeRestored(ticket.id, directory, record.lastProbe)
       const at = now()
       let finalGen = restoringGen + 1
       this.host.store.atomic(() => {
@@ -494,7 +494,7 @@ export class Workspaces {
           ...(ownedBranch ? { ownedBranch } : {}),
           brokenReason: undefined,
           lastError: undefined,
-          lastProbe: current.lastProbe ? { ...current.lastProbe, exists: true, branch, paseo, probedAt: at } : undefined,
+          lastProbe: probe ?? (current.lastProbe ? { ...current.lastProbe, exists: true, branch, probedAt: at } : undefined),
           updatedAt: at,
         })
       })
@@ -528,6 +528,20 @@ export class Workspaces {
       }
       throw error
     }
+  }
+
+  /** Refreshes live disk/Git/Paseo stats for a just-restored worktree without failing completion on transient probe errors. */
+  private async probeRestored(ticketId: string, directory: string, fallback: WorkspaceProbe | undefined): Promise<{ branch: string | null; probe: WorkspaceProbe | undefined }> {
+    const [inspected, paseo] = await Promise.all([
+      inspectWorktree(directory, this.workRoot(), this.maxSnapshotBytes()).catch(() => undefined),
+      this.observePaseo(ticketId),
+    ])
+    if (inspected) {
+      return { branch: inspected.probe.branch ?? null, probe: { ...inspected.probe, paseo } }
+    }
+    const branch = await readWorktreeBranch(directory).catch(() => null)
+    const at = now()
+    return { branch, probe: fallback ? { ...fallback, exists: true, branch, paseo, probedAt: at } : undefined }
   }
 
   /** Probes one or all ticket directories with bounded concurrency (max 3) and caches observations in SQLite. */
@@ -910,8 +924,7 @@ export class Workspaces {
         }
         await this.host.verifyDirectory(directory)
         await this.releasePaseoBarrier(ticketId, existing.paseoBarrierOpId, false)
-        const branch = await readWorktreeBranch(directory).catch(() => null)
-        const paseo = await this.observePaseo(ticketId)
+        const { branch, probe } = await this.probeRestored(ticketId, directory, existing.lastProbe)
         const opId = `release-${randomUUID().slice(0, 12)}`
         const at = now()
         const finalGen = existing.generation + 1
@@ -932,7 +945,7 @@ export class Workspaces {
             ...(ownedBranch ? { ownedBranch } : {}),
             brokenReason: undefined,
             lastError: undefined,
-            lastProbe: latest.lastProbe ? { ...latest.lastProbe, exists: true, branch, paseo, probedAt: at } : undefined,
+            lastProbe: probe ?? (latest.lastProbe ? { ...latest.lastProbe, exists: true, branch, probedAt: at } : undefined),
             updatedAt: at,
           })
         })

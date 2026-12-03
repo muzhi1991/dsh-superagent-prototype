@@ -585,6 +585,7 @@ describe('Workspaces lifecycle manager', () => {
     // Retrying restore on intact fingerprinted worktree releases the barrier cleanly and transitions to `present`!
     const retried = await f.workspaces.restore(idC, afterBarrierFail.generation)
     expect(retried.state).toBe('present')
+    expect(f.workspaces.item(idC)?.directoryBytes).toBeGreaterThan(0)
     expect(f.store.workspaces.get(idC)?.paseoBarrierOpId).toBeUndefined()
     expect(f.store.workspaces.get(idC)?.recoveryPlan).toBeUndefined()
 
