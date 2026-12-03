@@ -99,3 +99,35 @@ it('records nothing for a pause that changes nothing, refuses a sync while setup
   vi.mocked(Setup.prototype.configured).mockRestore()
   expect(() => settings.block('source:x')).toThrow(new UserError('unknownBlock', { block: 'source:x' }))
 })
+
+it('restricts worktree auto-reclaim and retention settings to panel origin and records history diffs', async () => {
+  h = await startRuntime()
+  const { settings, store } = h.runtime
+  const rev = store.blockRevision('executor')
+  const base = store.settings().executor
+  expect(base).toMatchObject({ worktreeAutoReclaim: 'off', worktreeRetentionDays: 7 })
+
+  // Non-panel tool origin MUST be refused for worktree retention/auto-reclaim fields!
+  await expect(settings.save('executor', { ...base, worktreeAutoReclaim: 'auto' }, rev, 'tool'))
+    .rejects.toThrow(new UserError('panelOnlyEnvironment'))
+  await expect(settings.save('executor', { ...base, worktreeRetentionDays: 3 }, rev, 'tool'))
+    .rejects.toThrow(new UserError('panelOnlyEnvironment'))
+
+  // Panel origin succeeds without restarting and records both diffs in policyHistory!
+  const saved = await settings.save('executor', {
+    ...base,
+    worktreeAutoReclaim: 'dry-run',
+    worktreeRetentionDays: 10,
+  }, rev, 'panel')
+  expect(saved.restarting).toBe(false)
+  expect(store.settings().executor).toMatchObject({
+    worktreeAutoReclaim: 'dry-run',
+    worktreeRetentionDays: 10,
+  })
+  const { policyHistory } = await import('../src/app/settings-history.ts')
+  const history = policyHistory(store, h.runtime.sources, 'v')
+  expect(history.items[0]?.changes).toEqual(expect.arrayContaining([
+    { code: 'worktreeAutoReclaim', from: 'off', to: 'dry-run' },
+    { code: 'worktreeRetentionDays', from: 7, to: 10 },
+  ]))
+})

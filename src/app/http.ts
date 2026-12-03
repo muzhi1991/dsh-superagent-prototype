@@ -27,8 +27,7 @@ import { settingsView } from './views/settings.ts'
 import { sourcesStatus, type SetupState } from './views/sources.ts'
 import { decisionList, search, threadDetail, threadList } from './views/threads.ts'
 import { executorLoad, ticketDetail, ticketList } from './views/tickets.ts'
-import type { Workspaces } from './workspaces.ts'
-import { workspaceFailure, workspaceRoutes } from './workspace-http.ts'
+import { workspaceFailure, workspaceRoutes, type WorkspaceHttpApi } from './workspace-http.ts'
 
 export interface HttpHost {
   readonly store: Store
@@ -40,7 +39,7 @@ export interface HttpHost {
   readonly settings: Pick<Settings, 'view' | 'save' | 'pause' | 'sync' | 'refreshLabels'>
   readonly engine: EngineForPeople
   readonly executor: Pick<DshExecutor, 'activeCount'>
-  readonly workspaces?: Pick<Workspaces, 'list' | 'item' | 'refresh' | 'reclaim' | 'restore' | 'deleteSnapshot'>
+  readonly workspaces?: WorkspaceHttpApi
   readonly health: Record<string, Health>
   readonly machine: Machine
   readonly masterId: string

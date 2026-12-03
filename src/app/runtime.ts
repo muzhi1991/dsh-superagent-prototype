@@ -239,6 +239,7 @@ export class Runtime extends Service implements SourceHost {
     if (this.closing()) return
     await this.workspaces.reconcile()
     if (this.closing()) return
+    this.workspaces.startScheduler()
     this.executor.resume()
     this.passes.start()
     this.effects.start()
@@ -256,7 +257,7 @@ export class Runtime extends Service implements SourceHost {
   /** Idempotent stop; concurrent or repeated calls share the same shutdown promise. */
   stop(): Promise<void> { return this.stopping ??= this.shutdown() }
   private async shutdown(): Promise<void> {
-    this.closingFlag = true; const passes = this.passes.stop(); this.stopped.abort()
+    this.closingFlag = true; this.workspaces.stopScheduler(); const passes = this.passes.stop(); this.stopped.abort()
     try {
       this.assessor.stop()
       const ids = [this.masterId, ...this.store.tickets.list().map(ticket => workerSessionId(ticket.id))]
@@ -265,12 +266,13 @@ export class Runtime extends Service implements SourceHost {
       await Promise.allSettled([passes, this.effects.drain(), ...agents.map(agent => agent.whenIdle())])
       // The workers' jobs and subagents stop too: their ends would start worker turns without the tool limits released below.
       await this.executor.shutdown()
-      await this.workspaces.drain()
       this.executor.dispose()
       this.sessions.dispose()
       for (const dispose of this.disposers.reverse()) dispose()
       await this.ctx.sessionPersistence.flush()
     } finally {
+      // Always finish draining in-flight workspace operations/sweeps before closing SQLite, even if executor.shutdown() threw.
+      await this.workspaces.drain().catch(() => {})
       // Close the database before releasing the directory lock so another process cannot open the database mid-write; a compromised lock may already be released.
       this.setup.restore()
       try { this.store.close() } finally {

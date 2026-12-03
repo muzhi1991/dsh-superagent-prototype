@@ -23,6 +23,11 @@ export interface RestoredWorktreeFingerprint {
   headSha: string
   indexTree: string
   wipTree: string
+  restoredMarker?: string
+  /** Effective verified overlay manifest captured at restore time (including compat plans rebuilt from frozen Git trees). */
+  restoredManifest?: UntrackedEntry[]
+  /** Untracked paths restored from `from_snapshot_head` (`indexTree` -> `wipTree` added entries) to preserve across future reclaims. */
+  restoredPreservedPaths?: string[]
 }
 
 export interface UntrackedEntry {
@@ -56,6 +61,10 @@ export interface RecoveryPlan {
   hasWorktreeChanges: boolean
   untrackedCount: number
   untrackedManifest?: UntrackedEntry[]
+  /** Untracked snapshot encoding: `'raw'` for unfiltered raw-byte snapshots; omitted on legacy `b7ae5f1` plans captured with `git add -A`. */
+  untrackedEncoding?: 'raw'
+  /** Explicit paths preserved across reclaims even if a newer `main` adds `.gitignore` rules matching them. */
+  preservedPaths?: string[]
   /** True when this snapshot is the sole retained copy of unmerged commits, tracked edits, or untracked files. */
   isUniqueCopy: boolean
   restoredAt?: string
@@ -72,6 +81,9 @@ export interface SnapshotHistoryEntry {
   commonGitDir: string
   mode: RecoveryMode
   isUniqueCopy: boolean
+  /** Exact per-worktree admin gitdir and unique marker written during restore; required before auto-GC can prove the restored copy still exists. */
+  restoredWtGitDir?: string
+  restoredMarker?: string
   deletedAt?: string
 }
 
@@ -85,6 +97,10 @@ export interface PaseoObservation {
   agentArchived?: boolean
   writeBarrier?: boolean
   agentStatus?: string
+  creationGeneration?: number
+  agentMissing?: boolean
+  launchUncertain?: boolean
+  uncertainRequests?: string[]
   checkedAt: string
   error?: string
 }
@@ -125,6 +141,12 @@ export interface WorkspaceRecord {
   paseoBarrierOpId?: string
   /** Exact verified worktree fingerprint recorded when restore succeeded on disk and only Paseo barrier release awaits retry. */
   restoredFingerprint?: RestoredWorktreeFingerprint
+  /** Per-worktree admin gitdir verified for the active `present` worktree (guards against path takeover by another worktree). */
+  activeWtGitDir?: string
+  /** Unique marker written inside `activeWtGitDir` when this worktree was created or restored by DSH. */
+  activeRestoredMarker?: string
+  /** Committed untracked relative paths restored into the active worktree (force-staged on subsequent reclaims even if ignored by a newer `main`). */
+  preservedUntrackedPaths?: string[]
   /** Local timestamp when the host observed the ticket ended and writers settled. */
   endedObservedAt?: string
   /** Current committed, unconsumed recovery plan for a reclaimed (or restore-failed broken) workspace. Cleared once restored to present. */
@@ -172,10 +194,36 @@ export interface WorkspaceItemView {
   probedAt?: string
   brokenReason?: WorkspaceBrokenReason
   lastError?: string
+  autoReclaimCandidate?: boolean
   actions: {
     reclaim: boolean
     restore: boolean
+    resetPaseoBinding?: boolean
   }
+}
+
+export interface BatchReclaimResult {
+  attempted: number
+  reclaimed: string[]
+  skipped: { ticketId: string; reason: string }[]
+  failed: { ticketId: string; error: string }[]
+  freedBytes: number
+}
+
+export interface AutoSweepResult {
+  mode: 'off' | 'dry-run' | 'auto'
+  candidates: string[]
+  reclaimed: string[]
+  skipped: { ticketId: string; reason: string }[]
+  failed: { ticketId: string; error: string }[]
+}
+
+export interface ResetPaseoBindingResult {
+  ticketId: string
+  generation: number
+  creationGeneration: number
+  label: string
+  uncertainRequests: string[]
 }
 
 export interface WorkspacesView {
@@ -186,6 +234,9 @@ export interface WorkspacesView {
     totalWorktreeBytes: number
     totalSnapshots: number
     totalSnapshotBytes: number
+    autoReclaimMode?: 'off' | 'dry-run' | 'auto'
+    autoReclaimCandidates?: number
+    lastAutoSweepAt?: string
     lastProbedAt?: string
   }
   items: WorkspaceItemView[]

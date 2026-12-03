@@ -125,11 +125,34 @@ it('serves workspace inventory, refresh, reclaim, restore, and snapshot deletion
         if (generation === 1) throw new WorkspaceConflictError('Cannot delete active snapshot')
         return { deleted: true, generation: expectedGeneration + 1 }
       },
+      reclaimBatch: async (ids?: string[], preSkipped: { ticketId: string; reason: string }[] = []) => {
+        calls.push(['reclaimBatch', ids, preSkipped])
+        return { attempted: ids?.length ?? 1, reclaimed: ids ?? ['t1'], skipped: preSkipped, failed: [], freedBytes: 100 }
+      },
+      resetPaseoBinding: async (id: string, expectedGeneration: number) => {
+        calls.push(['resetPaseoBinding', id, expectedGeneration])
+        return { ticketId: id, generation: expectedGeneration + 1, creationGeneration: 1, label: `b-${id}-g1`, uncertainRequests: [] }
+      },
     },
   })
   expect(await call('GET', 'workspaces')).toEqual({ status: 200, body: sample })
   expect(await call('POST', 'workspaces/refresh')).toEqual({ status: 200, body: sample })
   expect(await call('POST', 'workspaces/refresh?ticketId=t1')).toEqual({ status: 200, body: sample })
+  // Strict batch reclaim validation: bad JSON -> 400, unknown key -> 400, empty `{}` -> 400, `[]` -> no-op, missing ID -> skipped (not 404).
+  expect(await call('POST', 'workspaces/reclaim-batch', 'not json')).toMatchObject({ status: 400 })
+  expect(await call('POST', 'workspaces/reclaim-batch', { ticketId: ['t1'] })).toMatchObject({ status: 400 })
+  expect(await call('POST', 'workspaces/reclaim-batch', {})).toMatchObject({ status: 400 })
+  expect(await call('POST', 'workspaces/reclaim-batch', { ticketIds: [] })).toEqual({
+    status: 200, body: { attempted: 0, reclaimed: [], skipped: [], failed: [], freedBytes: 0 },
+  })
+  expect(await call('POST', 'workspaces/reclaim-batch', { ticketIds: ['t1', 'unknown'] })).toEqual({
+    status: 200,
+    body: { attempted: 1, reclaimed: ['t1'], skipped: [{ ticketId: 'unknown', reason: 'ticket_not_found' }], failed: [], freedBytes: 100 },
+  })
+  expect(await call('POST', 'workspaces/reclaim-batch', { all: true })).toMatchObject({ status: 200, body: { reclaimed: ['t1'] } })
+  expect(await call('POST', 'tickets/t1/workspace/paseo/reset', { expectedGeneration: 2 })).toEqual({
+    status: 200, body: { ticketId: 't1', generation: 3, creationGeneration: 1, label: 'b-t1-g1', uncertainRequests: [] },
+  })
   expect(await call('POST', 'tickets/t1/workspace/reclaim', {})).toMatchObject({ status: 400, body: { issues: [{ path: 'expectedGeneration' }] } })
   expect(await call('POST', 'tickets/unknown/workspace/reclaim', { expectedGeneration: 1 })).toEqual({ status: 404, body: { error: 'Ticket not found' } })
   expect(await call('POST', 'tickets/missing/workspace/reclaim', { expectedGeneration: 1 })).toEqual({ status: 404, body: { error: 'Workspace not found' } })
@@ -143,6 +166,9 @@ it('serves workspace inventory, refresh, reclaim, restore, and snapshot deletion
   expect(calls).toEqual([
     ['refresh', undefined],
     ['refresh', ['t1']],
+    ['reclaimBatch', ['t1'], [{ ticketId: 'unknown', reason: 'ticket_not_found' }]],
+    ['reclaimBatch', undefined, []],
+    ['resetPaseoBinding', 't1', 2],
     ['reclaim', 'missing', 1],
     ['reclaim', 'stale', 1],
     ['reclaim', 'blocked', 1],

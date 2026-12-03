@@ -109,7 +109,9 @@ function changeText(t: T, change: HistoryChange, sources: SourceView[]): string 
   const field = (change.part ? source?.policy?.fields : source?.fields)?.find(item => item.key === change.field)
   const shown = (value: unknown) => value === undefined || value === null || value === '' ? t('unsetValue') : typeof value === 'boolean'
     ? t(value ? 'yes' : 'no')
-    : change.code === 'mode' ? valueLabel(t, 'mode', String(value)) : String(value)
+    : change.code === 'mode' ? valueLabel(t, 'mode', String(value))
+    : change.code === 'worktreeAutoReclaim' ? valueLabel(t, 'worktreeAutoReclaim', String(value))
+    : String(value)
   return t(`change.${change.code}`,
     { items: (change.items ?? []).map(item => source?.labels[item] ?? item).join(t('listSeparator')),
     from: shown(change.from), to: shown(change.to), name: change.name ?? '', source: source ? localized(t, source.title)

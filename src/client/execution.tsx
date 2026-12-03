@@ -3,12 +3,12 @@ import { useRef, useState } from 'react'
 import { TICKET_FILTERS, type TicketFilter } from '../app/api.ts'
 import { LIMITS } from '../limits.ts'
 import { usePoll, type SettingsView, type SourceView, type StateView } from './api.ts'
-import { DisclosureRow, Icon, InfoTip, Input, Pill } from './controls.tsx'
+import { DisclosureRow, Icon, InfoTip, Input, Pill, SegmentedControl } from './controls.tsx'
 import { SaveBar } from './draft.tsx'
 import { usePanel } from './provider.tsx'
 import { TicketLine } from './rows.tsx'
 import { ConfigHistory, Field, Fields, ModelField, numberOf, useBlockDraft, useSettings } from './settings-kit.tsx'
-import { localized } from './text.ts'
+import { localized, valueLabel } from './text.ts'
 import { ConfirmButton, Hint, LabelValue, LoadMore, LoadState, Section, StatusHead } from './widgets.tsx'
 import { WorkspacesSection } from './workspaces.tsx'
 
@@ -79,10 +79,26 @@ export function ExecutionSettings() {
   const { blocks, environment, sources } = useSettings().settings
   // Keep raw user text (such as separators between blocked commands) in the draft and parse only on save.
   const executor = blocks.executor.value
-  const saved = { ...executor, maxWorkers: String(executor.maxWorkers), blockedCommands: executor.blockedCommands.join(' ') }
+  const saved = {
+    ...executor,
+    maxWorkers: String(executor.maxWorkers),
+    blockedCommands: executor.blockedCommands.join(' '),
+    worktreeAutoReclaim: executor.worktreeAutoReclaim ?? 'off',
+    worktreeRetentionDays: String(executor.worktreeRetentionDays ?? 7),
+  }
   const draft = useBlockDraft('executor', saved, blocks.executor.revision,
-    value => ({ ...value, maxWorkers: numberOf(value.maxWorkers), blockedCommands: value.blockedCommands.split(/[\s,]+/).filter(Boolean) }))
-  const value = draft.value
+    value => ({
+      ...value,
+      maxWorkers: numberOf(value.maxWorkers),
+      blockedCommands: value.blockedCommands.split(/[\s,]+/).filter(Boolean),
+      worktreeAutoReclaim: value.worktreeAutoReclaim ?? saved.worktreeAutoReclaim,
+      worktreeRetentionDays: numberOf(value.worktreeRetentionDays ?? saved.worktreeRetentionDays),
+    }))
+  const value = {
+    ...draft.value,
+    worktreeAutoReclaim: draft.value.worktreeAutoReclaim ?? saved.worktreeAutoReclaim,
+    worktreeRetentionDays: draft.value.worktreeRetentionDays ?? saved.worktreeRetentionDays,
+  }
   const edit = (next: Partial<typeof value>) => draft.edit({ ...value, ...next })
   const prepare = useRef<HTMLTextAreaElement>(null)
   const insert = (key: string) => {
@@ -119,6 +135,21 @@ export function ExecutionSettings() {
           <Field label={t('blockedCommands')} hint={t('blockedCommandsHint')}>
             <Input className="dt-mono" value={value.blockedCommands} placeholder={t('blockedCommandsNone')} spellCheck={false}
               onChange={event => edit({ blockedCommands: event.target.value })} />
+          </Field>
+        </div>
+        <div className="dt-form dt-block">
+          <h2 className="dt-block-title">{t('worktreeRetentionSection')}</h2>
+          <Section title={t('worktreeAutoReclaim')} hint={t('worktreeAutoReclaimHint')}>
+            <SegmentedControl className="dt-segmented" label={t('worktreeAutoReclaim')} value={value.worktreeAutoReclaim}
+              onChange={worktreeAutoReclaim => edit({ worktreeAutoReclaim })}
+              options={(['off', 'dry-run', 'auto'] as const).map(mode => ({
+                value: mode,
+                label: valueLabel(t, 'worktreeAutoReclaim', mode),
+              }))} />
+          </Section>
+          <Field label={t('worktreeRetentionDays')} hint={t('worktreeRetentionDaysHint')}>
+            <Input type="number" min={LIMITS.worktreeRetentionDays.min} max={LIMITS.worktreeRetentionDays.max} required
+              value={value.worktreeRetentionDays} onChange={event => edit({ worktreeRetentionDays: event.target.value })} />
           </Field>
         </div>
       </Fields>

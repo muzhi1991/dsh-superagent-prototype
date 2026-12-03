@@ -342,6 +342,31 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   } },
   'GET workspaces': { answer: () => server.workspaces },
   'POST workspaces/refresh': { query: ['ticketId'], answer: () => server.workspaces },
+  'POST workspaces/reclaim-batch': { body: true, answer: ({ body }) => {
+    const ids = Array.isArray(body?.ticketIds) ? new Set<string>(body.ticketIds) : undefined
+    const reclaimed: string[] = []
+    let freedBytes = 0
+    for (const item of server.workspaces.items) {
+      if (ids && !ids.has(item.ticketId)) continue
+      if (!item.actions.reclaim) continue
+      item.state = 'reclaimed'; item.generation += 1; item.actions.reclaim = false; item.actions.restore = true
+      reclaimed.push(item.ticketId)
+      freedBytes += item.directoryBytes
+    }
+    return { attempted: reclaimed.length, reclaimed, skipped: [], failed: [], freedBytes }
+  } },
+  'POST tickets/:id/workspace/paseo/reset': { body: true, answer: ({ params, body }) => {
+    const item = server.workspaces.items.find(row => row.ticketId === params.id)
+    if (!item) return refuse(404, 'Ticket not found')
+    if (body.expectedGeneration !== item.generation) return refuse(409, 'Workspace generation mismatch')
+    item.generation += 1
+    const nextGen = (item.paseo?.creationGeneration ?? 0) + 1
+    if (item.paseo) {
+      item.paseo = { ...item.paseo, creationGeneration: nextGen, agentMissing: false, launchUncertain: false, error: undefined }
+    }
+    item.actions.resetPaseoBinding = false
+    return { ticketId: item.ticketId, generation: item.generation, creationGeneration: nextGen, label: `superagent-${item.ticketId}-g${nextGen}`, uncertainRequests: item.paseo?.uncertainRequests ?? [] }
+  } },
   'POST tickets/:id/workspace/reclaim': { body: true, answer: ({ params, body }) => {
     const item = server.workspaces.items.find(row => row.ticketId === params.id)
     if (!item) return refuse(404, 'Ticket not found')

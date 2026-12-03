@@ -16,9 +16,9 @@ export function workspaceFailure(error: unknown): [number, Record<string, unknow
   return undefined
 }
 
-export type WorkspaceHttpApi = Pick<Workspaces, 'list' | 'refresh' | 'item' | 'reclaim' | 'restore' | 'deleteSnapshot'>
+export type WorkspaceHttpApi = Pick<Workspaces, 'list' | 'refresh' | 'item' | 'reclaim' | 'reclaimBatch' | 'restore' | 'deleteSnapshot' | 'resetPaseoBinding'>
 
-/** Builds the five `/orchestrator/api` route handlers delegated from `http.ts`. */
+/** Builds the `/orchestrator/api` workspace route handlers delegated from `http.ts`. */
 export function workspaceRoutes(
   workspaces: () => WorkspaceHttpApi | undefined,
   resolveTicketId: (id: string) => string,
@@ -31,6 +31,31 @@ export function workspaceRoutes(
       if (!manager) return EMPTY_WORKSPACES
       const ticketId = query.ticketId?.trim()
       return manager.refresh(ticketId ? [ticketId] : undefined)
+    },
+    'POST workspaces/reclaim-batch': async ({ body }: { body: () => Promise<unknown> }) => {
+      const parsed = z.object({
+        ticketIds: z.array(z.string().trim().min(1)).optional(),
+        all: z.boolean().optional(),
+      }).strict().parse(await body())
+      if (parsed.ticketIds !== undefined) {
+        if (parsed.ticketIds.length === 0) {
+          return { attempted: 0, reclaimed: [], skipped: [], failed: [], freedBytes: 0 }
+        }
+        const resolved: string[] = []
+        const unknownSkipped: { ticketId: string; reason: string }[] = []
+        for (const rawId of parsed.ticketIds) {
+          try {
+            resolved.push(resolveTicketId(rawId))
+          } catch {
+            unknownSkipped.push({ ticketId: rawId, reason: 'ticket_not_found' })
+          }
+        }
+        return requireEnabled().reclaimBatch(resolved, unknownSkipped)
+      }
+      if (parsed.all === true) {
+        return requireEnabled().reclaimBatch(undefined)
+      }
+      throw new WorkspaceBadRequestError('Batch reclaim requires explicit ticketIds or { all: true }')
     },
     'POST tickets/:id/workspace/reclaim': async ({ params, body }: { params: { id: string }; body: () => Promise<unknown> }) => {
       const { expectedGeneration } = z.object({ expectedGeneration: z.number().int().nonnegative() }).parse(await body())
@@ -46,6 +71,10 @@ export function workspaceRoutes(
         expectedGeneration: z.number().int().nonnegative(),
       }).parse(await body())
       return requireEnabled().deleteSnapshot(resolveTicketId(params.id), generation, expectedGeneration)
+    },
+    'POST tickets/:id/workspace/paseo/reset': async ({ params, body }: { params: { id: string }; body: () => Promise<unknown> }) => {
+      const { expectedGeneration } = z.object({ expectedGeneration: z.number().int().nonnegative() }).parse(await body())
+      return requireEnabled().resetPaseoBinding(resolveTicketId(params.id), expectedGeneration)
     },
   }
 }

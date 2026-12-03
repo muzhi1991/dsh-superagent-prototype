@@ -35,7 +35,7 @@ function stateDot(state: WorkspaceItemView['state']): 'done' | 'ongoing' | 'warn
 }
 
 function WorkspaceActions({ item, onChanged }: { item: WorkspaceItemView; onChanged: () => Promise<void> }) {
-  const { t, call } = usePanel()
+  const { t, call, notify } = usePanel()
   const run = async (work: () => Promise<unknown>) => {
     try {
       await work()
@@ -45,6 +45,7 @@ function WorkspaceActions({ item, onChanged }: { item: WorkspaceItemView; onChan
       throw failure
     }
   }
+  const uncertain = item.paseo?.uncertainRequests ?? []
   return <div className="dt-row-actions">
     {item.actions.reclaim && <ConfirmButton variant="outline" icon="trash" label={t('workspaceReclaim')}
       title={t('workspaceReclaimTitle')} message={t('workspaceReclaimConfirm', { title: item.ticketTitle })}
@@ -52,6 +53,15 @@ function WorkspaceActions({ item, onChanged }: { item: WorkspaceItemView; onChan
     {item.actions.restore && <ConfirmButton variant="outline" icon="refresh" label={t('workspaceRestore')}
       title={t('workspaceRestoreTitle')} message={t('workspaceRestoreConfirm', { title: item.ticketTitle })}
       onConfirm={() => run(() => call('POST tickets/:id/workspace/restore', { id: item.ticketId, body: { expectedGeneration: item.generation } }))} />}
+    {item.actions.resetPaseoBinding && <ConfirmButton variant="outline" icon="refresh" label={t('workspaceResetPaseo')}
+      title={t('workspaceResetPaseoTitle')}
+      message={uncertain.length > 0
+        ? t('workspaceResetPaseoConfirmUncertain', { title: item.ticketTitle, count: String(uncertain.length), requests: uncertain.join(', ') })
+        : t('workspaceResetPaseoConfirm', { title: item.ticketTitle })}
+      onConfirm={() => run(async () => {
+        const res = await call('POST tickets/:id/workspace/paseo/reset', { id: item.ticketId, body: { expectedGeneration: item.generation } })
+        notify(t('workspaceResetPaseoDone', { generation: String(res.creationGeneration) }))
+      })} />}
     {item.redundantSnapshots.map(snap => <ConfirmButton key={snap.generation} variant="outline" icon="trash"
       label={t('workspaceDeleteSnapshot', { generation: String(snap.generation) })}
       title={t('workspaceDeleteSnapshotTitle')}
@@ -86,22 +96,25 @@ function formatBlocker(t: ReturnType<typeof usePanel>['t'], code: string): strin
 function WorkspaceMeta({ item }: { item: WorkspaceItemView }) {
   const { t } = usePanel()
   const paseoTag = item.paseo?.bound
-    ? item.paseo.ownership === 'adopted'
-      ? <Tag tone="warning">{t('workspacePaseoAdopted')}</Tag>
-      : item.paseo.archived
-        ? <Tag tone="neutral">{t('workspacePaseoArchived')}</Tag>
-        : item.paseo.agentStatus === 'running' || item.paseo.agentStatus === 'initializing'
-          ? <Tag tone="warning">{t('workspacePaseoRunning')}</Tag>
-          : item.paseo.agentStatus === 'idle'
-            ? <Tag tone="info">{t('workspacePaseoIdle')}</Tag>
-            : item.paseo.agentStatus === 'closed'
-              ? <Tag tone="neutral">{t('workspacePaseoClosed')}</Tag>
-              : <Tag tone="info">{t('workspacePaseoBound')}</Tag>
+    ? (item.paseo.agentMissing || item.paseo.launchUncertain)
+      ? <Tag tone="danger">{t('workspacePaseoMissing')}</Tag>
+      : item.paseo.ownership === 'adopted'
+        ? <Tag tone="warning">{t('workspacePaseoAdopted')}</Tag>
+        : item.paseo.archived
+          ? <Tag tone="neutral">{t('workspacePaseoArchived')}</Tag>
+          : item.paseo.agentStatus === 'running' || item.paseo.agentStatus === 'initializing'
+            ? <Tag tone="warning">{t('workspacePaseoRunning')}</Tag>
+            : item.paseo.agentStatus === 'idle'
+              ? <Tag tone="info">{t('workspacePaseoIdle')}</Tag>
+              : item.paseo.agentStatus === 'closed'
+                ? <Tag tone="neutral">{t('workspacePaseoClosed')}</Tag>
+                : <Tag tone="info">{t('workspacePaseoBound')}</Tag>
     : null
   const sep = t('lang').startsWith('zh') ? '；' : '; '
   return <>
     <div className="dt-row-meta">
       <Tag tone={stateTone(item.state)}>{t(`workspaceState.${item.state}`)}</Tag>
+      {item.autoReclaimCandidate && <Tag tone="warning">{t('workspaceAutoCandidate')}</Tag>}
       {item.directoryExists && <span>{formatBytes(item.directoryBytes)}</span>}
       {item.recoveryMode && <Tag tone="outline">{t(`workspaceMode.${item.recoveryMode}`)}</Tag>}
       {item.snapshotBytes > 0 && <span>{formatBytes(item.snapshotBytes)}</span>}
@@ -130,6 +143,18 @@ function WorkspacesBody() {
     finally { setRefreshing(false) }
   }
   const summary: WorkspacesView['summary'] | undefined = data?.summary
+  const reclaimable = data?.items.filter(item => item.actions.reclaim) ?? []
+  const reclaimableBytes = reclaimable.reduce((sum, item) => sum + item.directoryBytes, 0)
+  const batchReclaim = async () => {
+    const res = await call('POST workspaces/reclaim-batch', { body: { ticketIds: reclaimable.map(item => item.ticketId) } })
+    await reload()
+    notify(t('workspaceBatchReclaimDone', {
+      reclaimed: String(res.reclaimed.length),
+      size: formatBytes(res.freedBytes),
+      skipped: String(res.skipped.length),
+      failed: String(res.failed.length),
+    }))
+  }
   return <div className="dt-disclosure-body">
     <div className="dt-row-meta">
       {summary && <span>{t('workspaceStorageSummary', {
@@ -138,10 +163,17 @@ function WorkspacesBody() {
         snapshots: String(summary.totalSnapshots),
         snapshotSize: formatBytes(summary.totalSnapshotBytes),
       })}</span>}
+      {summary?.autoReclaimMode === 'dry-run' && <Tag tone="warning">{t('workspaceAutoModeDryRun', { count: String(summary.autoReclaimCandidates ?? 0) })}</Tag>}
+      {summary?.autoReclaimMode === 'auto' && <Tag tone="info">{t('workspaceAutoModeAuto', { count: String(summary.autoReclaimCandidates ?? 0) })}</Tag>}
       {summary?.lastProbedAt && <span>{t('workspaceLastProbed')} · {when(summary.lastProbedAt, t('lang'))}</span>}
       <Button variant="outline" size="sm" icon={<Icon name="refresh" size={14} />} disabled={refreshing} onClick={() => { void refresh() }}>
         {refreshing ? t('workspaceRefreshing') : t('workspaceRefresh')}
       </Button>
+      {reclaimable.length > 0 && <ConfirmButton variant="outline" icon="trash"
+        label={t('workspaceBatchReclaim', { count: String(reclaimable.length), size: formatBytes(reclaimableBytes) })}
+        title={t('workspaceBatchReclaimTitle')}
+        message={t('workspaceBatchReclaimConfirm', { count: String(reclaimable.length), size: formatBytes(reclaimableBytes) })}
+        onConfirm={batchReclaim} />}
     </div>
     {summary && !summary.lastProbedAt && <Hint>{t('workspaceUnprobed')}</Hint>}
     <LoadState error={error} loading={!data} />

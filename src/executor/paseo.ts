@@ -48,9 +48,16 @@ export function hasActivePaseoBinding(stateDir: string, ticketId: string): boole
   const file = bindingPath(stateDir, ticketId)
   if (!existsSync(file)) return false
   try {
-    const parsed = JSON.parse(readFileSync(file, 'utf8')) as { workspaceArchived?: boolean; cancelled?: boolean; unboundBarrier?: boolean }
+    const parsed = JSON.parse(readFileSync(file, 'utf8')) as {
+      agentId?: string
+      launchAttempted?: string
+      workspaceArchived?: boolean
+      cancelled?: boolean
+      unboundBarrier?: boolean
+    }
     if (parsed.unboundBarrier === true) return false
     if (parsed.workspaceArchived === true && parsed.cancelled === true) return false
+    if (!parsed.agentId && !parsed.launchAttempted) return false
     return true
   } catch {
     return true
@@ -66,14 +73,22 @@ export async function stopPaseoAgent(stateDir: string, ticketId: string): Promis
  * Sets a per-ticket Paseo write barrier and archives any owned Paseo workspace.
  * Fails closed if a binding exists while `paseo.json` is missing, and also barriers unbound tickets when Paseo is configured.
  */
-export async function archivePaseoWorkspace(stateDir: string, ticketId: string, operationId?: string): Promise<{ archived: boolean; barrierSet?: boolean }> {
+export async function archivePaseoWorkspace(
+  stateDir: string,
+  ticketId: string,
+  operationId?: string,
+  options?: { refuseRunning?: boolean },
+): Promise<{ archived: boolean; barrierSet?: boolean }> {
   const hasConfig = existsSync(join(stateDir, 'paseo.json'))
   const hasBinding = existsSync(bindingPath(stateDir, ticketId))
   if (!hasConfig) {
     if (hasBinding) throw new Error(`Paseo binding exists for ${ticketId} but paseo.json is missing; refusing unsafe reclaim`)
     return { archived: false }
   }
-  const extra = operationId ? ['--operation-id', operationId] : []
+  const extra = [
+    ...(operationId ? ['--operation-id', operationId] : []),
+    ...(options?.refuseRunning ? ['--refuse-running', 'true'] : []),
+  ]
   const result = await runBridge('archive', stateDir, ticketId, 50_000, extra) as { archived?: boolean; barrierSet?: boolean }
   if (!result.archived && !result.barrierSet) throw new Error('Paseo workspace archive/barrier returned unconfirmed result')
   return { archived: Boolean(result.archived), barrierSet: Boolean(result.barrierSet || result.archived) }
@@ -107,5 +122,31 @@ export async function observePaseoBinding(stateDir: string, ticketId: string): P
     return { ...result, checkedAt: result.checkedAt || checkedAt }
   } catch (error) {
     return { bound: true, checkedAt, error: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+export async function resetPaseoBinding(
+  stateDir: string,
+  ticketId: string,
+): Promise<{ creationGeneration: number; label: string; uncertainRequests: string[] }> {
+  if (!existsSync(join(stateDir, 'paseo.json'))) {
+    throw new Error('Paseo is not configured for this deployment')
+  }
+  if (!existsSync(bindingPath(stateDir, ticketId))) {
+    throw new Error(`No Paseo binding exists for ticket ${ticketId}`)
+  }
+  const result = await runBridge('reset-binding', stateDir, ticketId, 30_000) as {
+    reset?: boolean
+    creationGeneration?: number
+    label?: string
+    uncertainRequests?: string[]
+  }
+  if (!result.reset || !result.label || typeof result.creationGeneration !== 'number') {
+    throw new Error('Paseo reset-binding returned an incomplete result')
+  }
+  return {
+    creationGeneration: result.creationGeneration,
+    label: result.label,
+    uncertainRequests: Array.isArray(result.uncertainRequests) ? result.uncertainRequests : [],
   }
 }

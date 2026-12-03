@@ -18,6 +18,66 @@ export const DEFAULT_MAX_SNAPSHOT_BYTES = 50 * 1024 * 1024
 const GIT_TIMEOUT_MS = 60_000
 const GIT_FETCH_TIMEOUT_MS = 120_000
 const ZERO_OID = '0'.repeat(40)
+export const WORKTREE_IDENTITY_MARKER_FILE = 'dsh-restored-snapshot-gen'
+
+/** Reads the private per-worktree identity marker from `<wtGitDir>` (rejects symlinks and unreadable files). */
+export async function readWorktreeIdentityMarker(wtGitDir: string): Promise<string | undefined> {
+  const markerPath = join(wtGitDir, WORKTREE_IDENTITY_MARKER_FILE)
+  try {
+    const st = await lstat(markerPath)
+    if (!st.isFile() || st.isSymbolicLink()) return undefined
+    const text = (await readFile(markerPath, 'utf8')).trim()
+    return text || undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Verifies every `untrackedManifest` entry exists on disk at `directory` with exact kind, mode, and Git blob OID
+ * (independent of `.gitignore`, so files ignored by a newer `main` are still strictly verified before downgrading a snapshot).
+ * Pass `{ filtered: true }` only when verifying legacy `b7ae5f1` `from_snapshot_head` snapshots whose blobs were captured via `git add -A`.
+ */
+export async function verifyUntrackedManifestOnDisk(
+  directory: string,
+  manifest: UntrackedEntry[],
+  options?: { filtered?: boolean },
+): Promise<void> {
+  if (!manifest.length) return
+  if (new Set(manifest.map(e => e.path)).size !== manifest.length) {
+    throw new Error('Restored untracked manifest contains duplicate paths')
+  }
+  const ceiling = { GIT_CEILING_DIRECTORIES: dirname(directory) }
+  const useFiltered = options?.filtered === true
+  for (const entry of manifest) {
+    validateSafeRelativePath(entry.path)
+    await assertNoSymlinkAncestors(directory, entry.path)
+    const target = join(directory, entry.path)
+    const st = await lstat(target).catch(() => undefined)
+    if (!st || st.isDirectory() || st.isSymbolicLink() !== (entry.kind === 'symlink')) {
+      throw new Error(`Restored untracked manifest entry missing or wrong kind: ${entry.path}`)
+    }
+    const existingMode = st.isSymbolicLink() ? '120000' : (st.mode & 0o111) ? '100755' : '100644'
+    if (existingMode !== entry.mode) {
+      throw new Error(`Restored untracked manifest entry mode mismatch at ${entry.path} (${existingMode} != ${entry.mode})`)
+    }
+    let existingOid = ''
+    if (st.isSymbolicLink()) {
+      const linkBuf = await readlink(target, { encoding: 'buffer' })
+      const hashed = await runGit(directory, ['hash-object', '--stdin'], { env: ceiling, input: linkBuf })
+      existingOid = hashed.ok ? hashed.stdout.trim() : ''
+    } else {
+      const hashArgs = useFiltered
+        ? ['hash-object', `--path=${entry.path}`, '--', target]
+        : ['hash-object', '--no-filters', '--', target]
+      const hashed = await runGit(directory, hashArgs, { env: ceiling })
+      existingOid = hashed.ok ? hashed.stdout.trim() : ''
+    }
+    if (!existingOid || existingOid !== entry.oid) {
+      throw new Error(`Restored untracked manifest entry content mismatch at ${entry.path}`)
+    }
+  }
+}
 // Match Git's `wt_status_get_state()` markers: do NOT include `REBASE_HEAD`, which Git leaves behind after `rebase (finish)`.
 const IN_PROGRESS_MARKERS = ['MERGE_HEAD', 'rebase-merge', 'rebase-apply', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG']
 const ALLOWED_DIR_FSYNC_ERRNOS = new Set(['EINVAL', 'EBADF', 'EROFS', 'EPERM', 'EISDIR', 'ENOTSUP', 'EOPNOTSUPP'])
@@ -45,6 +105,24 @@ export class PreDeleteVerificationError extends Error {
 export class SnapshotConflictError extends Error {
   constructor(message: string) { super(message); this.name = 'SnapshotConflictError' }
 }
+/** Raised when Git reports a non-UTF-8 POSIX filename that would silently collapse to U+FFFD under lenient UTF-8 decoding. */
+export class NonUtf8PathError extends Error {
+  constructor(message = 'Worktree contains a non-UTF-8 filename that cannot be safely snapshotted') {
+    super(message)
+    this.name = 'NonUtf8PathError'
+  }
+}
+
+const strictUtf8Decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+
+/** Strictly decodes raw NUL-delimited Git path bytes as UTF-8, failing closed on any invalid byte sequence without stripping BOM. */
+export function strictDecodeGitPaths(buf: Buffer): string {
+  try {
+    return strictUtf8Decoder.decode(buf)
+  } catch {
+    throw new NonUtf8PathError()
+  }
+}
 
 interface SnapshotFsHooks {
   fsyncFile?: (filePath: string) => Promise<void>
@@ -56,6 +134,7 @@ export function setSnapshotFsHooks(hooks?: SnapshotFsHooks): void {
 }
 
 interface GitResult { ok: boolean; code: number; stdout: string; stderr: string }
+interface GitStrictResult extends GitResult { nonUtf8?: boolean }
 
 function gitEnv(extra: Record<string, string | undefined> = {}): Record<string, string> {
   const base: Record<string, string | undefined> = { ...process.env }
@@ -77,7 +156,7 @@ function gitEnv(extra: Record<string, string | undefined> = {}): Record<string, 
   return Object.fromEntries(Object.entries(merged).filter((entry): entry is [string, string] => entry[1] !== undefined))
 }
 
-async function runGit(cwd: string, args: string[], options: { env?: Record<string, string | undefined>; timeoutMs?: number; input?: string } = {}): Promise<GitResult> {
+async function runGit(cwd: string, args: string[], options: { env?: Record<string, string | undefined>; timeoutMs?: number; input?: string | Buffer } = {}): Promise<GitResult> {
   try {
     const child = execFileAsync('git', args, {
       cwd,
@@ -109,6 +188,45 @@ async function runGitBuffer(cwd: string, args: string[], env: Record<string, str
     encoding: 'buffer',
   })
   return Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout)
+}
+
+/** Runs Git returning raw stdout bytes and strictly decoding them as UTF-8 so non-UTF-8 POSIX filenames never collapse to U+FFFD. */
+async function runGitStrictUtf8(
+  cwd: string,
+  args: string[],
+  options: { env?: Record<string, string | undefined>; timeoutMs?: number; input?: string | Buffer } = {},
+): Promise<GitStrictResult> {
+  try {
+    const child = execFileAsync('git', args, {
+      cwd,
+      env: gitEnv(options.env),
+      timeout: options.timeoutMs ?? GIT_TIMEOUT_MS,
+      maxBuffer: 32 * 1024 * 1024,
+      encoding: 'buffer',
+    })
+    if (options.input !== undefined) child.child.stdin?.end(options.input)
+    const { stdout, stderr } = await child
+    const outBuf = Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout)
+    const errStr = Buffer.isBuffer(stderr) ? stderr.toString('utf8') : String(stderr)
+    try {
+      return { ok: true, code: 0, stdout: strictDecodeGitPaths(outBuf), stderr: errStr }
+    } catch (error) {
+      if (error instanceof NonUtf8PathError) {
+        return { ok: false, code: 1, stdout: '', stderr: error.message, nonUtf8: true }
+      }
+      throw error
+    }
+  } catch (error) {
+    const err = error as { code?: unknown; stdout?: unknown; stderr?: unknown; message?: string }
+    const stdoutStr = Buffer.isBuffer(err.stdout) ? err.stdout.toString('utf8') : String(err.stdout ?? '')
+    const stderrStr = Buffer.isBuffer(err.stderr) ? err.stderr.toString('utf8') : String(err.stderr ?? err.message ?? String(error))
+    return {
+      ok: false,
+      code: typeof err.code === 'number' ? err.code : 1,
+      stdout: stdoutStr,
+      stderr: stderrStr,
+    }
+  }
 }
 
 function failMessage(result: GitResult, fallback: string): string {
@@ -202,7 +320,8 @@ async function deriveAddedEntriesFromFrozenTrees(
   headTree: string,
   wipTree: string,
 ): Promise<{ allAdded: boolean; entries: UntrackedEntry[] }> {
-  const diffRes = await runGit(commonGitDir, ['--git-dir', commonGitDir, 'diff-tree', '-r', '--no-renames', '-z', headTree, wipTree])
+  const diffRes = await runGitStrictUtf8(commonGitDir, ['--git-dir', commonGitDir, 'diff-tree', '-r', '--no-renames', '-z', headTree, wipTree])
+  if (diffRes.nonUtf8) throw new NonUtf8PathError()
   if (!diffRes.ok) throw new Error(`git diff-tree failed: ${failMessage(diffRes, 'diff-tree')}`)
   const tokens = diffRes.stdout.split('\0')
   const entries: UntrackedEntry[] = []
@@ -391,7 +510,12 @@ export async function readWorktreeBranch(directory: string): Promise<string | nu
 }
 
 /** Captures the exact linked-worktree identity + HEAD/index/WIP fingerprint of a verified restored worktree. */
-export async function fingerprintWorktree(directory: string, workRoot: string): Promise<{
+export async function fingerprintWorktree(
+  directory: string,
+  workRoot: string,
+  preservedUntrackedPaths?: string[],
+  options?: { legacyGitAddAll?: boolean },
+): Promise<{
   managedRepo: string
   commonGitDir: string
   wtGitDir: string
@@ -406,7 +530,13 @@ export async function fingerprintWorktree(directory: string, workRoot: string): 
   const headRes = await runGit(ownership.realDir, ['rev-parse', '--verify', 'HEAD^{commit}'], { env: { GIT_CEILING_DIRECTORIES: dirname(ownership.realDir) } })
   if (!headRes.ok || !headRes.stdout.trim()) throw new Error('Worktree HEAD is unresolvable')
   const tmpIndex = join(tmpdir(), `dsh-fp-${randomUUID().slice(0, 12)}.index`)
-  const { indexTree, wipTree, gitlinkPath } = await captureDualTrees(ownership.realDir, ownership.wtGitDir, tmpIndex)
+  const { indexTree, wipTree, gitlinkPath } = await captureDualTrees(
+    ownership.realDir,
+    ownership.wtGitDir,
+    tmpIndex,
+    preservedUntrackedPaths,
+    options,
+  )
   if (gitlinkPath) throw new Error(`Worktree contains unsupported gitlink at ${gitlinkPath}`)
   return {
     managedRepo: ownership.managedRepo,
@@ -426,8 +556,160 @@ async function resolveMainRef(commonGitDir: string): Promise<{ ref: string; sha:
   return undefined
 }
 
-/** Computes exact live `indexTree` and `wipTree` without mutating the worktree's real Git index. */
-async function captureDualTrees(cwd: string, wtGitDir: string, tmpIndexPath: string): Promise<{ indexTree: string; wipTree: string; gitlinkPath?: string }> {
+/** Derives all added file/symlink entries between `baseTree` and `targetTree` (e.g., untracked entries in `wipTree` vs `indexTree`). */
+async function deriveAddedEntriesBetweenTrees(commonGitDir: string, baseTree: string, targetTree: string): Promise<UntrackedEntry[]> {
+  if (!baseTree || !targetTree || baseTree === targetTree) return []
+  const diffRes = await runGitStrictUtf8(commonGitDir, ['--git-dir', commonGitDir, 'diff-tree', '-r', '--no-renames', '--diff-filter=A', '-z', baseTree, targetTree])
+  if (diffRes.nonUtf8) throw new NonUtf8PathError()
+  if (!diffRes.ok) throw new Error(`git diff-tree added entries failed: ${failMessage(diffRes, 'diff-tree added entries')}`)
+  const tokens = diffRes.stdout.split('\0')
+  const entries: UntrackedEntry[] = []
+  for (let i = 0; i + 1 < tokens.length; i += 2) {
+    const meta = tokens[i]!
+    const relPath = tokens[i + 1]!
+    if (!meta || !relPath) continue
+    const match = /^:([0-7]{6}) ([0-7]{6}) ([0-9a-f]{40}) ([0-9a-f]{40}) A/.exec(meta)
+    if (!match) continue
+    const [, , newMode, , newOid] = match
+    if (newMode !== '100644' && newMode !== '100755' && newMode !== '120000') continue
+    entries.push({
+      path: relPath,
+      mode: newMode,
+      oid: newOid!,
+      size: 0,
+      kind: newMode === '120000' ? 'symlink' : 'file',
+    })
+  }
+  return entries
+}
+
+/** Derives literal relative paths added between `baseTree` and `targetTree` (e.g., untracked paths in `wipTree` vs `indexTree`). */
+export async function deriveAddedPathsBetweenTrees(commonGitDir: string, baseTree: string, targetTree: string): Promise<string[]> {
+  if (!baseTree || !targetTree || baseTree === targetTree) return []
+  const res = await runGitStrictUtf8(commonGitDir, ['--git-dir', commonGitDir, 'diff-tree', '-r', '--no-renames', '--diff-filter=A', '--name-only', '-z', baseTree, targetTree])
+  if (res.nonUtf8) throw new NonUtf8PathError()
+  if (!res.ok) throw new Error(`git diff-tree added paths failed: ${failMessage(res, 'diff-tree added paths')}`)
+  return res.stdout.split('\0').filter(Boolean)
+}
+
+/**
+ * Reconstructs expected untracked entries directly from a committed `from_snapshot_head` plan's frozen bundle
+ * (`indexTree -> wipTree`), never trusting the live worktree fingerprint alone when verifying legacy retries.
+ */
+export async function deriveExpectedUntrackedEntriesFromPlan(plan: RecoveryPlan): Promise<UntrackedEntry[]> {
+  if (plan.mode !== 'from_snapshot_head') return []
+  await verifySnapshotBundleIntegrity(plan)
+  if (!plan.bundlePath) {
+    throw new SnapshotIntegrityError('Recovery plan is missing bundlePath for frozen tree inspection')
+  }
+  const commonGitDir = plan.commonGitDir
+  const headsRes = await runGit(commonGitDir, ['--git-dir', commonGitDir, 'bundle', 'list-heads', plan.bundlePath])
+  if (!headsRes.ok) {
+    throw new SnapshotIntegrityError(`Cannot inspect snapshot bundle heads: ${failMessage(headsRes, 'bundle list-heads')}`)
+  }
+  const bundleHeads = new Map<string, string>()
+  for (const line of headsRes.stdout.split(/\r?\n/).filter(Boolean)) {
+    const [oid, ref] = line.trim().split(/\s+/)
+    if (oid && ref) bundleHeads.set(ref, oid)
+  }
+  const indexRef = [...bundleHeads.keys()].find(ref => ref.endsWith('/index'))
+  const wipRef = [...bundleHeads.keys()].find(ref => ref.endsWith('/wip'))
+  if (!indexRef || !wipRef) {
+    throw new SnapshotIntegrityError('Snapshot bundle is missing required index/wip refs')
+  }
+  const verifyPrefix = `refs/dsh-verify/${randomUUID().slice(0, 12)}`
+  const tempRefs = [`${verifyPrefix}/index`, `${verifyPrefix}/wip`]
+  try {
+    const fetchRes = await runGit(commonGitDir, [
+      '--git-dir', commonGitDir, 'fetch', '--no-tags', plan.bundlePath,
+      `${indexRef}:${verifyPrefix}/index`,
+      `${wipRef}:${verifyPrefix}/wip`,
+    ])
+    if (!fetchRes.ok) {
+      throw new SnapshotIntegrityError(`Failed to fetch snapshot bundle for verification: ${failMessage(fetchRes, 'bundle fetch')}`)
+    }
+    const idxTreeRes = await runGit(commonGitDir, ['--git-dir', commonGitDir, 'rev-parse', '--verify', `${verifyPrefix}/index^{tree}`])
+    const wipTreeRes = await runGit(commonGitDir, ['--git-dir', commonGitDir, 'rev-parse', '--verify', `${verifyPrefix}/wip^{tree}`])
+    if (!idxTreeRes.ok || !idxTreeRes.stdout.trim() || !wipTreeRes.ok || !wipTreeRes.stdout.trim()) {
+      throw new SnapshotIntegrityError('Failed to resolve frozen index/wip trees from snapshot bundle')
+    }
+    const indexTree = idxTreeRes.stdout.trim()
+    const wipTree = wipTreeRes.stdout.trim()
+    if (plan.indexTree && indexTree !== plan.indexTree) {
+      throw new SnapshotIntegrityError('Snapshot bundle index tree does not match recovery plan')
+    }
+    if (plan.wipTree && wipTree !== plan.wipTree) {
+      throw new SnapshotIntegrityError('Snapshot bundle wip tree does not match recovery plan')
+    }
+    return await deriveAddedEntriesBetweenTrees(commonGitDir, indexTree, wipTree)
+  } finally {
+    for (const refName of tempRefs) {
+      await runGit(commonGitDir, ['--git-dir', commonGitDir, 'update-ref', '-d', refName]).catch(() => {})
+    }
+  }
+}
+
+function parseStagedPaths(lsFilesStageZ: string): Set<string> {
+  const paths = new Set<string>()
+  for (const record of lsFilesStageZ.split('\0')) {
+    if (!record) continue
+    const tab = record.indexOf('\t')
+    if (tab >= 0) paths.add(record.slice(tab + 1))
+  }
+  return paths
+}
+
+/**
+ * Checks every directory along `trackedSet` & `extraPaths` (plus worktree root) via OS `lstat` on `.gitattributes`.
+ * Any `.gitattributes` visible to the host OS (including `.git/info/exclude`-ignored files, hardlinks, or mixed-case
+ * `.GitAttributes` on case-insensitive filesystems) that is NOT tracked verbatim as lowercase `.gitattributes` in the
+ * Git index is conservatively blocked.
+ */
+async function hasUntrackedGitattributes(
+  cwd: string,
+  trackedSet: Set<string>,
+  extraPaths: Iterable<string> = [],
+): Promise<boolean> {
+  const candidateDirs = new Set<string>([''])
+  const addAncestorDirs = (relPath: string) => {
+    let dir = dirname(relPath)
+    while (dir && dir !== '.' && dir !== '/') {
+      if (candidateDirs.has(dir)) break
+      candidateDirs.add(dir)
+      dir = dirname(dir)
+    }
+  }
+  for (const p of trackedSet) addAncestorDirs(p)
+  for (const p of extraPaths) addAncestorDirs(p)
+
+  for (const dirRel of candidateDirs) {
+    const attrRel = dirRel ? `${dirRel}/.gitattributes` : '.gitattributes'
+    if (trackedSet.has(attrRel)) continue
+    try {
+      await lstat(join(cwd, attrRel))
+      return true
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === 'ENOENT' || code === 'ENOTDIR') continue
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * Computes exact live `indexTree` and `wipTree` without mutating the worktree's real Git index.
+ * Tracked files are updated via `git add -u` (preserving normal Git tracked semantics), while ALL untracked files
+ * (both `--exclude-standard` and explicitly preserved paths) are hashed as raw unfiltered bytes (`--no-filters` / Buffer
+ * `readlink`) and inserted via `git update-index -z --index-info` (literal filenames, zero pathspec/EOL distortion).
+ */
+async function captureDualTrees(
+  cwd: string,
+  wtGitDir: string,
+  tmpIndexPath: string,
+  forceAddPaths?: string[],
+  options?: { legacyGitAddAll?: boolean },
+): Promise<{ indexTree: string; wipTree: string; gitlinkPath?: string; forceAddedPaths: string[] }> {
   const ceiling = { GIT_CEILING_DIRECTORIES: dirname(cwd) }
   const indexTreeRes = await runGit(cwd, ['write-tree'], { env: ceiling })
   if (!indexTreeRes.ok) throw new Error(`git write-tree failed: ${failMessage(indexTreeRes, 'index write-tree')}`)
@@ -435,14 +717,147 @@ async function captureDualTrees(cwd: string, wtGitDir: string, tmpIndexPath: str
 
   await copyFile(join(wtGitDir, 'index'), tmpIndexPath)
   try {
-    const addRes = await runGit(cwd, ['add', '-A'], { env: { ...ceiling, GIT_INDEX_FILE: tmpIndexPath } })
-    if (!addRes.ok) throw new Error(`git add -A on temp index failed: ${failMessage(addRes, 'temp add')}`)
-    const stageRes = await runGit(cwd, ['ls-files', '--stage', '-z'], { env: { ...ceiling, GIT_INDEX_FILE: tmpIndexPath } })
+    if (options?.legacyGitAddAll) {
+      const addRes = await runGit(cwd, ['add', '-A'], { env: { ...ceiling, GIT_INDEX_FILE: tmpIndexPath } })
+      if (!addRes.ok) throw new Error(`git add -A on temp index failed: ${failMessage(addRes, 'temp add')}`)
+      let stageRes = await runGitStrictUtf8(cwd, ['ls-files', '--stage', '-z'], { env: { ...ceiling, GIT_INDEX_FILE: tmpIndexPath } })
+      if (stageRes.nonUtf8) throw new NonUtf8PathError()
+      if (!stageRes.ok) throw new Error(`git ls-files --stage on temp index failed: ${failMessage(stageRes, 'temp stage')}`)
+      const forceAddedPaths: string[] = []
+      if (forceAddPaths?.length) {
+        const alreadyStaged = parseStagedPaths(stageRes.stdout)
+        const indexInfoLines: string[] = []
+        for (const rel of new Set(forceAddPaths)) {
+          if (alreadyStaged.has(rel)) continue
+          validateSafeRelativePath(rel)
+          await assertNoSymlinkAncestors(cwd, rel)
+          const absPath = join(cwd, rel)
+          const st = await lstat(absPath).catch(() => undefined)
+          if (!st) continue
+          if (st.isDirectory()) {
+            const hasGit = await lstat(join(absPath, '.git')).then(() => true, () => false)
+            if (hasGit) return { indexTree, wipTree: '', gitlinkPath: rel, forceAddedPaths: [] }
+            continue
+          }
+          let oid = ''
+          let mode = '100644'
+          if (st.isSymbolicLink()) {
+            mode = '120000'
+            const targetBuf = await readlink(absPath, { encoding: 'buffer' })
+            const hashed = await runGit(cwd, ['hash-object', '-w', '--stdin'], { env: ceiling, input: targetBuf })
+            if (!hashed.ok || !hashed.stdout.trim()) throw new Error(`git hash-object symlink failed for ${rel}: ${failMessage(hashed, 'hash-object')}`)
+            oid = hashed.stdout.trim()
+          } else {
+            mode = (st.mode & 0o111) ? '100755' : '100644'
+            // Use `--path=<rel>` so legacy filtered semantics (EOL / `working-tree-encoding` / clean filter) match
+            // `b7ae5f1`'s `git add -A` even when `<rel>` is now ignored by `.gitignore` or `.git/info/exclude`!
+            const hashed = await runGit(cwd, ['hash-object', '-w', `--path=${rel}`, '--', absPath], { env: ceiling })
+            if (!hashed.ok || !hashed.stdout.trim()) throw new Error(`git hash-object --path failed for ${rel}: ${failMessage(hashed, 'hash-object')}`)
+            oid = hashed.stdout.trim()
+          }
+          indexInfoLines.push(`${mode} ${oid}\t${rel}`)
+          forceAddedPaths.push(rel)
+        }
+        if (indexInfoLines.length > 0) {
+          const updRes = await runGit(cwd, ['update-index', '-z', '--index-info'], {
+            env: { ...ceiling, GIT_INDEX_FILE: tmpIndexPath },
+            input: `${indexInfoLines.join('\0')}\0`,
+          })
+          if (!updRes.ok) throw new Error(`git update-index legacy force paths failed: ${failMessage(updRes, 'temp update-index')}`)
+          stageRes = await runGitStrictUtf8(cwd, ['ls-files', '--stage', '-z'], { env: { ...ceiling, GIT_INDEX_FILE: tmpIndexPath } })
+          if (stageRes.nonUtf8) throw new NonUtf8PathError()
+          if (!stageRes.ok) throw new Error(`git ls-files --stage on temp index failed: ${failMessage(stageRes, 'temp stage')}`)
+        }
+      }
+      const gitlinkPath = findGitlinkInStageOutput(stageRes.stdout)
+      const wipTreeRes = await runGit(cwd, ['write-tree'], { env: { ...ceiling, GIT_INDEX_FILE: tmpIndexPath } })
+      if (!wipTreeRes.ok) throw new Error(`git write-tree on temp index failed: ${failMessage(wipTreeRes, 'temp write-tree')}`)
+      return { indexTree, wipTree: wipTreeRes.stdout.trim(), ...(gitlinkPath ? { gitlinkPath } : {}), forceAddedPaths }
+    }
+
+    const realIndexStageRes = await runGitStrictUtf8(cwd, ['ls-files', '--stage', '-z'], { env: ceiling })
+    if (realIndexStageRes.nonUtf8) throw new NonUtf8PathError()
+    if (!realIndexStageRes.ok) {
+      throw new Error(`git ls-files --stage on worktree index failed: ${failMessage(realIndexStageRes, 'real stage')}`)
+    }
+    const trackedInRealIndex = parseStagedPaths(realIndexStageRes.stdout)
+    // Reject `git add -N` (intent-to-add) entries: they appear in `ls-files --stage` but are omitted from `write-tree`,
+    // so `git add -u` would otherwise apply filters while raw sampling skips them!
+    const indexTreePathsRes = await runGitStrictUtf8(cwd, ['ls-tree', '-r', '--name-only', '-z', indexTree], { env: ceiling })
+    if (indexTreePathsRes.nonUtf8) throw new NonUtf8PathError()
+    if (!indexTreePathsRes.ok) {
+      throw new Error(`git ls-tree on indexTree failed: ${failMessage(indexTreePathsRes, 'ls-tree index')}`)
+    }
+    const indexTreePaths = new Set(indexTreePathsRes.stdout.split('\0').filter(Boolean))
+    for (const rel of trackedInRealIndex) {
+      if (!indexTreePaths.has(rel)) {
+        throw new Error(`Worktree index contains unsupported intent-to-add entry: ${rel}`)
+      }
+    }
+
+    const othersRes = await runGitStrictUtf8(cwd, ['ls-files', '--others', '--exclude-standard', '-z'], { env: ceiling })
+    if (othersRes.nonUtf8) throw new NonUtf8PathError()
+    if (!othersRes.ok) {
+      throw new Error(`git ls-files --others failed: ${failMessage(othersRes, 'ls-files others')}`)
+    }
+    const discoveredUntracked = othersRes.stdout.split('\0').filter(Boolean)
+    for (const rel of discoveredUntracked) {
+      if (rel.endsWith('/')) {
+        return { indexTree, wipTree: '', gitlinkPath: rel.replace(/\/+$/, ''), forceAddedPaths: [] }
+      }
+    }
+
+    const addTrackedRes = await runGit(cwd, ['add', '-u'], { env: { ...ceiling, GIT_INDEX_FILE: tmpIndexPath } })
+    if (!addTrackedRes.ok) throw new Error(`git add -u on temp index failed: ${failMessage(addTrackedRes, 'temp add -u')}`)
+
+    const candidateUntracked = new Set<string>([...discoveredUntracked, ...(forceAddPaths ?? [])])
+    const forceAddedPaths: string[] = []
+    const indexInfoLines: string[] = []
+    for (const rel of candidateUntracked) {
+      if (trackedInRealIndex.has(rel)) continue
+      validateSafeRelativePath(rel)
+      await assertNoSymlinkAncestors(cwd, rel)
+      const absPath = join(cwd, rel)
+      const st = await lstat(absPath).catch(() => undefined)
+      if (!st) continue
+      if (st.isDirectory()) {
+        const hasGit = await lstat(join(absPath, '.git')).then(() => true, () => false)
+        if (hasGit) return { indexTree, wipTree: '', gitlinkPath: rel, forceAddedPaths: [] }
+        continue
+      }
+      // Hash exact raw bytes WITHOUT `.gitattributes` clean/EOL filters (and raw Buffer for POSIX symlinks)
+      // and stage by literal filename via `--index-info -z` (immune to Git pathspec magic).
+      let oid = ''
+      let mode = '100644'
+      if (st.isSymbolicLink()) {
+        mode = '120000'
+        const targetBuf = await readlink(absPath, { encoding: 'buffer' })
+        const hashed = await runGit(cwd, ['hash-object', '-w', '--stdin'], { env: ceiling, input: targetBuf })
+        if (!hashed.ok || !hashed.stdout.trim()) throw new Error(`git hash-object symlink failed for ${rel}: ${failMessage(hashed, 'hash-object')}`)
+        oid = hashed.stdout.trim()
+      } else {
+        mode = (st.mode & 0o111) ? '100755' : '100644'
+        const hashed = await runGit(cwd, ['hash-object', '-w', '--no-filters', '--', absPath], { env: ceiling })
+        if (!hashed.ok || !hashed.stdout.trim()) throw new Error(`git hash-object --no-filters failed for ${rel}: ${failMessage(hashed, 'hash-object')}`)
+        oid = hashed.stdout.trim()
+      }
+      indexInfoLines.push(`${mode} ${oid}\t${rel}`)
+      forceAddedPaths.push(rel)
+    }
+    if (indexInfoLines.length > 0) {
+      const updRes = await runGit(cwd, ['update-index', '-z', '--index-info'], {
+        env: { ...ceiling, GIT_INDEX_FILE: tmpIndexPath },
+        input: `${indexInfoLines.join('\0')}\0`,
+      })
+      if (!updRes.ok) throw new Error(`git update-index untracked paths on temp index failed: ${failMessage(updRes, 'temp update-index')}`)
+    }
+    const stageRes = await runGitStrictUtf8(cwd, ['ls-files', '--stage', '-z'], { env: { ...ceiling, GIT_INDEX_FILE: tmpIndexPath } })
+    if (stageRes.nonUtf8) throw new NonUtf8PathError()
     if (!stageRes.ok) throw new Error(`git ls-files --stage on temp index failed: ${failMessage(stageRes, 'temp stage')}`)
     const gitlinkPath = findGitlinkInStageOutput(stageRes.stdout)
     const wipTreeRes = await runGit(cwd, ['write-tree'], { env: { ...ceiling, GIT_INDEX_FILE: tmpIndexPath } })
     if (!wipTreeRes.ok) throw new Error(`git write-tree on temp index failed: ${failMessage(wipTreeRes, 'temp write-tree')}`)
-    return { indexTree, wipTree: wipTreeRes.stdout.trim(), ...(gitlinkPath ? { gitlinkPath } : {}) }
+    return { indexTree, wipTree: wipTreeRes.stdout.trim(), ...(gitlinkPath ? { gitlinkPath } : {}), forceAddedPaths }
   } finally {
     await unlink(tmpIndexPath).catch(() => {})
   }
@@ -459,7 +874,12 @@ export interface InspectedWorktree {
  * Performs read-only Git admission checks, recursive nested-repo detection, and disk sizing for one Ticket worktree.
  * Every failing Git inspection produces an explicit blocker.
  */
-export async function inspectWorktree(directory: string, workRoot: string, maxSnapshotBytes = DEFAULT_MAX_SNAPSHOT_BYTES): Promise<InspectedWorktree> {
+export async function inspectWorktree(
+  directory: string,
+  workRoot: string,
+  maxSnapshotBytes = DEFAULT_MAX_SNAPSHOT_BYTES,
+  preservedUntrackedPaths?: string[],
+): Promise<InspectedWorktree> {
   const probedAt = new Date().toISOString()
   const ownership = await verifyWorktreeOwnership(directory, workRoot)
   if (!ownership.exists) {
@@ -491,12 +911,15 @@ export async function inspectWorktree(directory: string, workRoot: string, maxSn
     }
   }
 
-  const unmerged = await runGit(cwd, ['ls-files', '-u', '-z'], { env: ceiling })
-  if (!unmerged.ok) blockers.push('git_index_error')
+  const unmerged = await runGitStrictUtf8(cwd, ['ls-files', '-u', '-z'], { env: ceiling })
+  if (unmerged.nonUtf8) blockers.push('non_utf8_filename')
+  else if (!unmerged.ok) blockers.push('git_index_error')
   else if (unmerged.stdout.length > 0) blockers.push('unmerged_index')
 
-  const flags = await runGit(cwd, ['ls-files', '-v', '-z'], { env: ceiling })
-  if (!flags.ok) {
+  const flags = await runGitStrictUtf8(cwd, ['ls-files', '-v', '-z'], { env: ceiling })
+  if (flags.nonUtf8) {
+    blockers.push('non_utf8_filename')
+  } else if (!flags.ok) {
     blockers.push('git_index_flags_failed')
   } else {
     const entries = flags.stdout.split('\0').filter(Boolean)
@@ -505,8 +928,9 @@ export async function inspectWorktree(directory: string, workRoot: string, maxSn
     }
   }
 
-  const stagedEntries = await runGit(cwd, ['ls-files', '--stage', '-z'], { env: ceiling })
-  if (!stagedEntries.ok) blockers.push('git_stage_check_failed')
+  const stagedEntries = await runGitStrictUtf8(cwd, ['ls-files', '--stage', '-z'], { env: ceiling })
+  if (stagedEntries.nonUtf8) blockers.push('non_utf8_filename')
+  else if (!stagedEntries.ok) blockers.push('git_stage_check_failed')
   else if (findGitlinkInStageOutput(stagedEntries.stdout)) blockers.push('contains_submodules')
 
   const headRes = await runGit(cwd, ['rev-parse', '--verify', 'HEAD^{commit}'], { env: ceiling })
@@ -522,8 +946,10 @@ export async function inspectWorktree(directory: string, workRoot: string, maxSn
   if (!submodRes.ok) blockers.push('submodule_check_failed')
   else if (submodRes.stdout.trim().length > 0) blockers.push('contains_submodules')
 
-  const dirsRes = await runGit(cwd, ['ls-files', '--others', '--exclude-standard', '--directory', '-z'], { env: ceiling })
-  if (!dirsRes.ok) {
+  const dirsRes = await runGitStrictUtf8(cwd, ['ls-files', '--others', '--exclude-standard', '--directory', '-z'], { env: ceiling })
+  if (dirsRes.nonUtf8) {
+    blockers.push('non_utf8_filename')
+  } else if (!dirsRes.ok) {
     blockers.push('git_ls_files_failed')
   } else {
     const dirCandidates = dirsRes.stdout.split('\0').filter(item => item.endsWith('/'))
@@ -532,17 +958,50 @@ export async function inspectWorktree(directory: string, workRoot: string, maxSn
     if (nested.scanError) blockers.push('untracked_scan_failed')
   }
 
-  const stagedRes = headSha ? await runGit(cwd, ['diff', '--cached', '--name-only', '-z', 'HEAD'], { env: ceiling }) : undefined
-  if (headSha && !stagedRes?.ok) blockers.push('git_diff_failed')
+  const stagedRes = headSha ? await runGitStrictUtf8(cwd, ['diff', '--cached', '--name-only', '-z', 'HEAD'], { env: ceiling }) : undefined
+  if (stagedRes?.nonUtf8) blockers.push('non_utf8_filename')
+  else if (headSha && !stagedRes?.ok) blockers.push('git_diff_failed')
   const stagedPaths = stagedRes?.ok ? stagedRes.stdout.split('\0').filter(Boolean) : []
 
-  const unstagedRes = await runGit(cwd, ['diff', '--name-only', '-z'], { env: ceiling })
-  if (!unstagedRes.ok) blockers.push('git_diff_failed')
+  // Detect `git add -N` (intent-to-add) entries strictly read-only without mutating `.git/objects`.
+  if (headSha) {
+    const itaVis = await runGitStrictUtf8(cwd, ['diff', '--cached', '--raw', '--no-renames', '--ita-visible-in-index', '-z', 'HEAD'], { env: ceiling })
+    const itaInv = await runGitStrictUtf8(cwd, ['diff', '--cached', '--raw', '--no-renames', '--ita-invisible-in-index', '-z', 'HEAD'], { env: ceiling })
+    if (itaVis.nonUtf8 || itaInv.nonUtf8) blockers.push('non_utf8_filename')
+    else if (!itaVis.ok || !itaInv.ok) blockers.push('git_diff_failed')
+    else if (itaVis.stdout !== itaInv.stdout) blockers.push('intent_to_add_files')
+  }
+
+  const unstagedRes = await runGitStrictUtf8(cwd, ['diff', '--name-only', '-z'], { env: ceiling })
+  if (unstagedRes.nonUtf8) blockers.push('non_utf8_filename')
+  else if (!unstagedRes.ok) blockers.push('git_diff_failed')
   const unstagedPaths = unstagedRes.ok ? unstagedRes.stdout.split('\0').filter(Boolean) : []
 
-  const untrackedRes = await runGit(cwd, ['ls-files', '--others', '--exclude-standard', '-z'], { env: ceiling })
-  if (!untrackedRes.ok) blockers.push('git_ls_files_failed')
+  const untrackedRes = await runGitStrictUtf8(cwd, ['ls-files', '--others', '--exclude-standard', '-z'], { env: ceiling })
+  if (untrackedRes.nonUtf8) blockers.push('non_utf8_filename')
+  else if (!untrackedRes.ok) blockers.push('git_ls_files_failed')
   const untrackedPaths = untrackedRes.ok ? untrackedRes.stdout.split('\0').filter(Boolean) : []
+  const trackedSet = stagedEntries.ok ? parseStagedPaths(stagedEntries.stdout) : new Set<string>()
+  const untrackedSet = new Set(untrackedPaths)
+
+  // Include existing preserved untracked paths (even if ignored by a newer `.gitignore`) in BOTH uncompressed size
+  // admission (`maxSnapshotBytes`) AND `check-attr filter=lfs` admission!
+  if (preservedUntrackedPaths?.length) {
+    for (const relPath of new Set(preservedUntrackedPaths)) {
+      if (trackedSet.has(relPath) || untrackedSet.has(relPath)) continue
+      try {
+        validateSafeRelativePath(relPath)
+        await assertNoSymlinkAncestors(cwd, relPath)
+      } catch {
+        blockers.push('untracked_stat_failed')
+        continue
+      }
+      const st = await lstat(join(cwd, relPath)).catch(() => undefined)
+      if (!st || st.isDirectory()) continue
+      untrackedSet.add(relPath)
+      untrackedPaths.push(relPath)
+    }
+  }
 
   let untrackedCount = 0
   let untrackedBytes = 0
@@ -558,18 +1017,30 @@ export async function inspectWorktree(directory: string, workRoot: string, maxSn
     untrackedBytes += st.size
   }
 
+  if (await hasUntrackedGitattributes(cwd, trackedSet, untrackedPaths)) {
+    blockers.push('untracked_gitattributes')
+  }
+
   const touchedPaths = [...new Set([...stagedPaths, ...unstagedPaths, ...untrackedPaths])]
   if (touchedPaths.length > 0) {
-    const attrRes = await runGit(cwd, ['check-attr', '-z', '--stdin', 'filter'], {
+    const attrRes = await runGitStrictUtf8(cwd, ['check-attr', '-z', '--stdin', 'filter', 'working-tree-encoding'], {
       env: ceiling,
       input: `${touchedPaths.join('\0')}\0`,
     })
-    if (!attrRes.ok) {
+    if (attrRes.nonUtf8) {
+      blockers.push('non_utf8_filename')
+    } else if (!attrRes.ok) {
       blockers.push('git_attr_check_failed')
     } else {
       const parts = attrRes.stdout.split('\0')
       for (let i = 0; i + 2 < parts.length; i += 3) {
-        if (parts[i + 2] === 'lfs') { blockers.push('lfs_dirty_files'); break }
+        const relPath = parts[i]!
+        const attrName = parts[i + 1]!
+        const attrVal = parts[i + 2]!
+        if (attrName === 'filter' && attrVal === 'lfs') blockers.push('lfs_dirty_files')
+        if (untrackedSet.has(relPath) && attrVal !== 'unspecified' && attrVal !== 'unset') {
+          blockers.push('unsupported_untracked_attributes')
+        }
       }
     }
   }
@@ -629,6 +1100,7 @@ export interface CreateSnapshotOptions {
   endedOutcome?: string
   endedAssignmentId?: string
   maxSnapshotBytes?: number
+  preservedUntrackedPaths?: string[]
 }
 
 /**
@@ -637,7 +1109,7 @@ export interface CreateSnapshotOptions {
  */
 export async function createWorktreeSnapshot(options: CreateSnapshotOptions): Promise<{ plan: RecoveryPlan; inspected: InspectedWorktree }> {
   const maxBytes = options.maxSnapshotBytes ?? DEFAULT_MAX_SNAPSHOT_BYTES
-  const inspected = await inspectWorktree(options.directory, options.workRoot, maxBytes)
+  const inspected = await inspectWorktree(options.directory, options.workRoot, maxBytes, options.preservedUntrackedPaths)
   const { probe, ownership, headTree, mainRef } = inspected
   if (!probe.exists || !ownership.ok || !ownership.realDir || !ownership.wtGitDir || !ownership.commonGitDir || !ownership.managedRepo) {
     throw new Error(`Worktree failed ownership verification: ${probe.blockers.join(', ') || 'unknown'}`)
@@ -663,7 +1135,12 @@ export async function createWorktreeSnapshot(options: CreateSnapshotOptions): Pr
 
   try {
     // Freeze exact indexTree & wipTree FIRST; derive mode & overlay manifest strictly from these frozen trees!
-    const { indexTree, wipTree, gitlinkPath } = await captureDualTrees(cwd, ownership.wtGitDir, tmpIndex)
+    const { indexTree, wipTree, gitlinkPath, forceAddedPaths } = await captureDualTrees(
+      cwd,
+      ownership.wtGitDir,
+      tmpIndex,
+      options.preservedUntrackedPaths,
+    )
     if (gitlinkPath) {
       throw new Error(`Worktree contains unsupported gitlink / nested git repository at ${gitlinkPath}`)
     }
@@ -707,6 +1184,7 @@ export async function createWorktreeSnapshot(options: CreateSnapshotOptions): Pr
         hasIndexChanges: false,
         hasWorktreeChanges: false,
         untrackedCount: 0,
+        untrackedEncoding: 'raw',
         isUniqueCopy: false,
       }
       return { plan, inspected }
@@ -773,6 +1251,10 @@ export async function createWorktreeSnapshot(options: CreateSnapshotOptions): Pr
     const bundleSha256 = await sha256File(stagingBundle)
     const finalBundlePath = join(finalDir, 'snapshot.bundle')
 
+    const preservedPaths = [...new Set([
+      ...(overlayManifest?.map(e => e.path) ?? []),
+      ...forceAddedPaths,
+    ])]
     const plan: RecoveryPlan = {
       mode,
       generation: options.generation,
@@ -796,6 +1278,8 @@ export async function createWorktreeSnapshot(options: CreateSnapshotOptions): Pr
       hasWorktreeChanges,
       untrackedCount: overlayManifest ? overlayManifest.length : (probe.untrackedCount ?? 0),
       ...(overlayManifest ? { untrackedManifest: overlayManifest } : {}),
+      untrackedEncoding: 'raw',
+      ...(preservedPaths.length ? { preservedPaths } : {}),
       isUniqueCopy: true,
     }
 
@@ -881,8 +1365,12 @@ export async function verifySnapshotAndWorktreeBeforeDelete(options: {
   plan: RecoveryPlan
   directory: string
   workRoot: string
+  expectedWtGitDir?: string
+  expectedMarker?: string
+  preservedUntrackedPaths?: string[]
+  onContentVerified?: () => Promise<void> | void
 }): Promise<{ dirPresent: boolean }> {
-  const { plan, directory, workRoot } = options
+  const { plan, directory, workRoot, expectedWtGitDir, expectedMarker, preservedUntrackedPaths, onContentVerified } = options
   await verifySnapshotBundleIntegrity(plan)
 
   let dirPresent: boolean
@@ -900,6 +1388,15 @@ export async function verifySnapshotAndWorktreeBeforeDelete(options: {
   if (ownership.commonGitDir !== plan.commonGitDir || ownership.managedRepo !== plan.managedRepo) {
     throw new PreDeleteVerificationError('Worktree repository identity changed before deletion', 'pre_delete_drift')
   }
+  if (expectedWtGitDir && ownership.wtGitDir !== expectedWtGitDir) {
+    throw new PreDeleteVerificationError('Worktree identity mismatch before deletion: per-worktree gitdir changed', 'pre_delete_drift')
+  }
+  if (expectedMarker) {
+    const liveMarker = await readWorktreeIdentityMarker(ownership.wtGitDir)
+    if (!liveMarker || liveMarker !== expectedMarker) {
+      throw new PreDeleteVerificationError('Worktree identity mismatch before deletion: identity marker missing or changed', 'pre_delete_drift')
+    }
+  }
 
   const ceiling = { GIT_CEILING_DIRECTORIES: dirname(ownership.realDir) }
   const headRes = await runGit(ownership.realDir, ['rev-parse', '--verify', 'HEAD^{commit}'], { env: ceiling })
@@ -913,7 +1410,51 @@ export async function verifySnapshotAndWorktreeBeforeDelete(options: {
   }
 
   const tmpIndex = join(tmpdir(), `dsh-verify-${randomUUID().slice(0, 12)}.index`)
-  const { indexTree, wipTree, gitlinkPath } = await captureDualTrees(ownership.realDir, ownership.wtGitDir, tmpIndex)
+  const legacyGitAddAll = plan.untrackedEncoding !== 'raw'
+  const forceAddPathSet = new Set([...(preservedUntrackedPaths ?? []), ...(plan.preservedPaths ?? [])])
+  // For legacy `b7ae5f1` `delete_approved` crash replays without `plan.preservedPaths`, recover expected untracked paths
+  // from the frozen plan so a shared `.git/info/exclude` update during downtime does not cause a false `pre_delete_drift`.
+  if (legacyGitAddAll && forceAddPathSet.size === 0) {
+    if (plan.mode === 'from_snapshot_head') {
+      try {
+        for (const entry of await deriveExpectedUntrackedEntriesFromPlan(plan)) forceAddPathSet.add(entry.path)
+      } catch (error) {
+        throw new PreDeleteVerificationError(`Failed to derive expected paths from legacy plan: ${error instanceof Error ? error.message : String(error)}`, 'snapshot_corrupted')
+      }
+    } else if (plan.mode === 'fresh_main_plus_untracked' && plan.untrackedManifest?.length) {
+      for (const entry of plan.untrackedManifest) forceAddPathSet.add(entry.path)
+    }
+  }
+  const forceAddPaths = [...forceAddPathSet]
+  const liveStageRes = await runGitStrictUtf8(ownership.realDir, ['ls-files', '--stage', '-z'], { env: ceiling })
+  if (liveStageRes.nonUtf8) {
+    throw new PreDeleteVerificationError('Worktree contains a non-UTF-8 filename before deletion', 'pre_delete_drift')
+  }
+  if (!liveStageRes.ok) {
+    throw new PreDeleteVerificationError(`Failed to inspect worktree index before deletion: ${failMessage(liveStageRes, 'ls-files --stage')}`, 'pre_delete_drift')
+  }
+  const liveTrackedSet = parseStagedPaths(liveStageRes.stdout)
+  if (await hasUntrackedGitattributes(ownership.realDir, liveTrackedSet, forceAddPaths)) {
+    throw new PreDeleteVerificationError('Untracked .gitattributes appeared before deletion', 'pre_delete_drift')
+  }
+
+  let indexTree = ''
+  let wipTree = ''
+  let gitlinkPath: string | undefined
+  try {
+    ({ indexTree, wipTree, gitlinkPath } = await captureDualTrees(
+      ownership.realDir,
+      ownership.wtGitDir,
+      tmpIndex,
+      forceAddPaths,
+      legacyGitAddAll ? { legacyGitAddAll: true } : undefined,
+    ))
+  } catch (error) {
+    if (error instanceof NonUtf8PathError) {
+      throw new PreDeleteVerificationError(error.message, 'pre_delete_drift')
+    }
+    throw error
+  }
   if (gitlinkPath) {
     throw new PreDeleteVerificationError(`Unsupported nested git repo appeared before deletion: ${gitlinkPath}`, 'pre_delete_drift')
   }
@@ -922,6 +1463,27 @@ export async function verifySnapshotAndWorktreeBeforeDelete(options: {
   }
   if (plan.wipTree && wipTree !== plan.wipTree) {
     throw new PreDeleteVerificationError('Worktree files or untracked content drifted after snapshot approval', 'pre_delete_drift')
+  }
+  if (onContentVerified) await onContentVerified()
+  // Re-resolve live bidirectional ownership from `directory` AFTER content verification (never trust a cached `wtGitDir`
+  // in case the original worktree was moved away and another worktree took over `directory` mid-verification!).
+  const finalOwnership = await verifyWorktreeOwnership(directory, workRoot)
+  if (!finalOwnership.ok || !finalOwnership.wtGitDir || !finalOwnership.commonGitDir) {
+    throw new PreDeleteVerificationError(`Worktree ownership changed before deletion: ${finalOwnership.blockers.join(', ')}`, 'pre_delete_drift')
+  }
+  if (
+    finalOwnership.commonGitDir !== plan.commonGitDir
+    || finalOwnership.managedRepo !== plan.managedRepo
+    || finalOwnership.wtGitDir !== ownership.wtGitDir
+    || (expectedWtGitDir && finalOwnership.wtGitDir !== expectedWtGitDir)
+  ) {
+    throw new PreDeleteVerificationError('Worktree identity mismatch before deletion: target path switched worktrees during verification', 'pre_delete_drift')
+  }
+  if (expectedMarker) {
+    const finalMarker = await readWorktreeIdentityMarker(finalOwnership.wtGitDir)
+    if (!finalMarker || finalMarker !== expectedMarker) {
+      throw new PreDeleteVerificationError('Worktree identity mismatch before deletion: identity marker missing or changed at target path', 'pre_delete_drift')
+    }
   }
   return { dirPresent: true }
 }
@@ -966,9 +1528,21 @@ export async function verifyAndRemoveWorktree(options: {
   workRoot: string
   ticketShortName?: string
   ownedBranch?: string
+  expectedWtGitDir?: string
+  expectedMarker?: string
+  preservedUntrackedPaths?: string[]
+  onContentVerified?: () => Promise<void> | void
 }): Promise<{ dirRemoved: boolean; branchDeleted: boolean; branchNote?: string }> {
-  const { plan, directory, workRoot, ticketShortName, ownedBranch } = options
-  const { dirPresent } = await verifySnapshotAndWorktreeBeforeDelete({ plan, directory, workRoot })
+  const { plan, directory, workRoot, ticketShortName, ownedBranch, expectedWtGitDir, expectedMarker, preservedUntrackedPaths, onContentVerified } = options
+  const { dirPresent } = await verifySnapshotAndWorktreeBeforeDelete({
+    plan,
+    directory,
+    workRoot,
+    expectedWtGitDir,
+    expectedMarker,
+    preservedUntrackedPaths,
+    onContentVerified,
+  })
   if (dirPresent) {
     const rmRes = await runGit(plan.commonGitDir, ['--git-dir', plan.commonGitDir, 'worktree', 'remove', '--force', directory])
     if (!rmRes.ok) throw new Error(`git worktree remove failed: ${failMessage(rmRes, 'worktree remove')}`)
@@ -1025,7 +1599,7 @@ export interface RestoreOptions {
 }
 
 function validateSafeRelativePath(relPath: string): void {
-  if (!relPath || isAbsolute(relPath)) throw new RestoreConflictError(`Unsafe untracked path: ${relPath}`, [relPath])
+  if (!relPath || relPath.includes('\0') || isAbsolute(relPath)) throw new RestoreConflictError(`Unsafe untracked path: ${relPath}`, [relPath])
   const parts = relPath.split(/[\\/]/)
   if (parts.some(part => !part || part === '.' || part === '..' || part === '.git')) {
     throw new RestoreConflictError(`Unsafe untracked path: ${relPath}`, [relPath])
@@ -1050,7 +1624,7 @@ async function assertNoSymlinkAncestors(root: string, relPath: string): Promise<
  * Throws `SnapshotIntegrityError` if a required snapshot is missing or corrupted (never silently creates an empty dir).
  * Rolls back a half-created worktree created during THIS call on error while preserving the snapshot bundle intact.
  */
-export async function restoreWorktree(options: RestoreOptions): Promise<void> {
+export async function restoreWorktree(options: RestoreOptions): Promise<{ restoredManifest?: UntrackedEntry[]; restoredPreservedPaths?: string[] }> {
   const { plan, directory, operationId, ticketShortName, fetchOrigin = true } = options
   if (await pathExistsStrict(directory)) {
     throw new Error(`Target worktree directory already exists: ${directory}`)
@@ -1065,7 +1639,7 @@ export async function restoreWorktree(options: RestoreOptions): Promise<void> {
 
   if (plan.mode === 'fresh_main') {
     await createFreshMainWorktree(commonGitDir, directory, branchName, fetchOrigin)
-    return
+    return {}
   }
 
   if (!plan.bundlePath || !plan.bundleSha256) {
@@ -1148,7 +1722,52 @@ export async function restoreWorktree(options: RestoreOptions): Promise<void> {
       createdInThisCall = { branch: plan.branch, branchCreated, expectedBranchSha: plan.headSha }
 
       const ceiling = { GIT_CEILING_DIRECTORIES: dirname(directory) }
-      const rtWork = await runGit(directory, ['-c', 'core.hooksPath=/dev/null', 'read-tree', '-m', '-u', 'HEAD', `${restorePrefix}/wip`], { env: ceiling })
+      const isRawUntracked = plan.untrackedEncoding === 'raw'
+      const fetchedIdxTreeRes = await runGit(commonGitDir, ['--git-dir', commonGitDir, 'rev-parse', '--verify', `${restorePrefix}/index^{tree}`])
+      const fetchedWipTreeRes = await runGit(commonGitDir, ['--git-dir', commonGitDir, 'rev-parse', '--verify', `${restorePrefix}/wip^{tree}`])
+      if (!fetchedIdxTreeRes.ok || !fetchedIdxTreeRes.stdout.trim() || !fetchedWipTreeRes.ok || !fetchedWipTreeRes.stdout.trim()) {
+        throw new SnapshotIntegrityError('Failed to resolve frozen index/wip trees from snapshot bundle')
+      }
+      const fetchedIndexTree = fetchedIdxTreeRes.stdout.trim()
+      const fetchedWipTree = fetchedWipTreeRes.stdout.trim()
+      if (plan.indexTree && fetchedIndexTree !== plan.indexTree) {
+        throw new SnapshotIntegrityError('Snapshot bundle index tree does not match recovery plan')
+      }
+      if (plan.wipTree && fetchedWipTree !== plan.wipTree) {
+        throw new SnapshotIntegrityError('Snapshot bundle wip tree does not match recovery plan')
+      }
+      const untrackedEntries = await deriveAddedEntriesBetweenTrees(commonGitDir, fetchedIndexTree, fetchedWipTree)
+
+      // For raw-byte snapshots (`untrackedEncoding === 'raw'`), strip raw untracked entries out of the checkout tree
+      // before `read-tree -m -u` so required `.gitattributes` smudge / encoding filters run ONLY on tracked files and
+      // never reject or mutate raw untracked blobs; then write raw untracked entries directly from `cat-file blob` below.
+      // For legacy `b7ae5f1` plans (`untrackedEncoding === undefined`), preserve Git's full checkout filter semantics
+      // (e.g. `working-tree-encoding=UTF-16LE` / `eol=crlf`) and do NOT overwrite checked-out files with raw blobs!
+      let checkoutTarget = `${restorePrefix}/wip`
+      if (isRawUntracked && untrackedEntries.length > 0) {
+        for (const entry of untrackedEntries) validateSafeRelativePath(entry.path)
+        const tmpCheckoutIndex = join(tmpdir(), `dsh-restore-tracked-${randomUUID().slice(0, 12)}.index`)
+        try {
+          const rtTmp = await runGit(commonGitDir, ['--git-dir', commonGitDir, 'read-tree', fetchedWipTree], {
+            env: { GIT_INDEX_FILE: tmpCheckoutIndex },
+          })
+          if (!rtTmp.ok) throw new Error(`git read-tree temp wip failed: ${failMessage(rtTmp, 'read-tree temp wip')}`)
+          const rmTmp = await runGit(commonGitDir, ['--git-dir', commonGitDir, 'update-index', '--force-remove', '-z', '--stdin'], {
+            env: { GIT_INDEX_FILE: tmpCheckoutIndex },
+            input: `${untrackedEntries.map(e => e.path).join('\0')}\0`,
+          })
+          if (!rmTmp.ok) throw new Error(`git update-index strip raw untracked failed: ${failMessage(rmTmp, 'update-index remove')}`)
+          const wtTmp = await runGit(commonGitDir, ['--git-dir', commonGitDir, 'write-tree'], {
+            env: { GIT_INDEX_FILE: tmpCheckoutIndex },
+          })
+          if (!wtTmp.ok || !wtTmp.stdout.trim()) throw new Error(`git write-tree tracked wip failed: ${failMessage(wtTmp, 'write-tree tracked wip')}`)
+          checkoutTarget = wtTmp.stdout.trim()
+        } finally {
+          await unlink(tmpCheckoutIndex).catch(() => {})
+        }
+      }
+
+      const rtWork = await runGit(directory, ['-c', 'core.hooksPath=/dev/null', 'read-tree', '-m', '-u', 'HEAD', checkoutTarget], { env: ceiling })
       if (!rtWork.ok) throw new Error(`git read-tree wip failed: ${failMessage(rtWork, 'read-tree wip')}`)
       const rtIdx = await runGit(directory, ['-c', 'core.hooksPath=/dev/null', 'read-tree', '--reset', `${restorePrefix}/index`], { env: ceiling })
       if (!rtIdx.ok) throw new Error(`git read-tree index failed: ${failMessage(rtIdx, 'read-tree index')}`)
@@ -1161,8 +1780,25 @@ export async function restoreWorktree(options: RestoreOptions): Promise<void> {
       if (plan.indexTree && (!verifiedIdx.ok || verifiedIdx.stdout.trim() !== plan.indexTree)) {
         throw new SnapshotIntegrityError('Post-restore index verification failed')
       }
+      if (isRawUntracked) {
+        for (const entry of untrackedEntries) {
+          validateSafeRelativePath(entry.path)
+          await assertNoSymlinkAncestors(directory, entry.path)
+          const target = join(directory, entry.path)
+          const blob = await runGitBuffer(commonGitDir, ['--git-dir', commonGitDir, 'cat-file', 'blob', entry.oid])
+          await mkdir(dirname(target), { recursive: true })
+          await unlink(target).catch(() => {})
+          if (entry.kind === 'symlink') {
+            await symlink(blob, target)
+          } else {
+            await writeFile(target, blob)
+            if (entry.mode === '100755') await chmod(target, 0o755)
+          }
+        }
+      }
+      const restoredPreservedPaths = untrackedEntries.map(e => e.path)
       createdInThisCall = undefined
-      return
+      return { ...(restoredPreservedPaths.length ? { restoredPreservedPaths } : {}) }
     }
 
     if (plan.mode === 'fresh_main_plus_untracked') {
@@ -1175,17 +1811,59 @@ export async function restoreWorktree(options: RestoreOptions): Promise<void> {
       const created = await createFreshMainWorktree(commonGitDir, directory, branchName, fetchOrigin)
       createdInThisCall = { branch: created.branch, branchCreated: created.branchCreated, expectedBranchSha: created.headSha }
 
-      // Prefer frozen tree diff if plan was saved with headSha/wipTree; fall back to stored manifest for compatibility.
-      let manifest = plan.untrackedManifest
-      if (!manifest && plan.headSha && plan.wipTree) {
-        const headTreeRes = await runGit(commonGitDir, ['--git-dir', commonGitDir, 'rev-parse', '--verify', `${plan.headSha}^{tree}`])
-        if (headTreeRes.ok) {
-          const derived = await deriveAddedEntriesFromFrozenTrees(commonGitDir, headTreeRes.stdout.trim(), plan.wipTree)
-          if (!derived.allAdded) throw new SnapshotIntegrityError('Frozen snapshot tree contains non-added tracked changes incompatible with overlay restore')
-          manifest = derived.entries
-        }
+      const fetchedWipTreeRes = await runGit(commonGitDir, ['--git-dir', commonGitDir, 'rev-parse', '--verify', `${restorePrefix}/wip^{tree}`])
+      if (!fetchedWipTreeRes.ok || !fetchedWipTreeRes.stdout.trim()) {
+        throw new SnapshotIntegrityError('Failed to resolve frozen wip tree from untracked snapshot bundle')
       }
-      manifest ??= []
+      const fetchedWipTree = fetchedWipTreeRes.stdout.trim()
+      if (plan.wipTree && fetchedWipTree !== plan.wipTree) {
+        throw new SnapshotIntegrityError('Untracked snapshot bundle wip tree does not match recovery plan')
+      }
+
+      // ALWAYS strictly derive and cross-check overlay entries from the frozen Git trees (strict UTF-8!) so a legacy
+      // `b7ae5f1` manifest with collapsed non-UTF-8 filenames fails closed instead of silently dropping a file!
+      let manifest: UntrackedEntry[]
+      if (plan.headSha) {
+        const headTreeRes = await runGit(commonGitDir, ['--git-dir', commonGitDir, 'rev-parse', '--verify', `${plan.headSha}^{tree}`])
+        if (!headTreeRes.ok) {
+          throw new SnapshotIntegrityError(`Cannot verify untrackedManifest: head tree ${plan.headSha} is unavailable`)
+        }
+        let derived: { allAdded: boolean; entries: UntrackedEntry[] }
+        try {
+          derived = await deriveAddedEntriesFromFrozenTrees(commonGitDir, headTreeRes.stdout.trim(), fetchedWipTree)
+        } catch (error) {
+          if (error instanceof NonUtf8PathError) {
+            throw new SnapshotIntegrityError(`Untracked snapshot tree contains non-UTF-8 filename incompatible with restore: ${error.message}`)
+          }
+          throw error
+        }
+        if (!derived.allAdded) {
+          throw new SnapshotIntegrityError('Frozen snapshot tree contains non-added tracked changes incompatible with overlay restore')
+        }
+        if (plan.untrackedManifest) {
+          const sameEntry = (a: UntrackedEntry, b: UntrackedEntry) =>
+            a.path === b.path && a.mode === b.mode && a.oid === b.oid && a.kind === b.kind
+          const storedByPath = new Map(plan.untrackedManifest.map(e => [e.path, e]))
+          if (
+            storedByPath.size !== plan.untrackedManifest.length
+            || derived.entries.length !== plan.untrackedManifest.length
+            || derived.entries.some(e => {
+              const s = storedByPath.get(e.path)
+              return !s || !sameEntry(s, e)
+            })
+          ) {
+            throw new SnapshotIntegrityError('Stored untrackedManifest does not match frozen Git snapshot tree')
+          }
+        }
+        manifest = derived.entries
+      } else if (plan.untrackedManifest) {
+        if (new Set(plan.untrackedManifest.map(e => e.path)).size !== plan.untrackedManifest.length) {
+          throw new SnapshotIntegrityError('Stored untrackedManifest contains duplicate paths')
+        }
+        manifest = plan.untrackedManifest
+      } else {
+        throw new SnapshotIntegrityError('fresh_main_plus_untracked plan is missing untrackedManifest and headSha')
+      }
 
       const conflicts: string[] = []
       const toWrite: UntrackedEntry[] = []
@@ -1202,10 +1880,11 @@ export async function restoreWorktree(options: RestoreOptions): Promise<void> {
           }
           let existingOid = ''
           if (existing.isSymbolicLink()) {
-            const hashed = await runGit(directory, ['hash-object', '--stdin'], { env: ceiling, input: await readlink(target) })
+            const linkBuf = await readlink(target, { encoding: 'buffer' })
+            const hashed = await runGit(directory, ['hash-object', '--stdin'], { env: ceiling, input: linkBuf })
             existingOid = hashed.ok ? hashed.stdout.trim() : ''
           } else {
-            const hashed = await runGit(directory, ['hash-object', '--', entry.path], { env: ceiling })
+            const hashed = await runGit(directory, ['hash-object', '--no-filters', '--', target], { env: ceiling })
             existingOid = hashed.ok ? hashed.stdout.trim() : ''
           }
           const existingMode = existing.isSymbolicLink() ? '120000' : (existing.mode & 0o111) ? '100755' : '100644'
@@ -1224,15 +1903,16 @@ export async function restoreWorktree(options: RestoreOptions): Promise<void> {
         await mkdir(dirname(target), { recursive: true })
         const blob = await runGitBuffer(commonGitDir, ['--git-dir', commonGitDir, 'cat-file', 'blob', entry.oid])
         if (entry.kind === 'symlink') {
-          await symlink(blob.toString('utf8'), target)
+          await symlink(blob, target)
         } else {
           await writeFile(target, blob)
           if (entry.mode === '100755') await chmod(target, 0o755)
         }
       }
       createdInThisCall = undefined
-      return
+      return { restoredManifest: manifest }
     }
+    return {}
   } catch (error) {
     if (createdInThisCall) {
       await runGit(commonGitDir, ['--git-dir', commonGitDir, 'worktree', 'remove', '--force', directory]).catch(() => {})

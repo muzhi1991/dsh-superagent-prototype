@@ -12,8 +12,10 @@ import {
   assertNoWriteBarrier,
   canonicalPath,
   observeWorkspaceBinding,
+  recoverArchivedWorkspace,
   recoverWorkspaceIfNeeded,
   releaseWorkspaceBarrier,
+  resetWorkspaceBinding,
 } from './paseo-workspace.mjs'
 
 const exec = promisify(execFile)
@@ -32,8 +34,8 @@ export async function command(args) {
     if (!rest[i].startsWith('--') || rest[i + 1] === undefined) throw new Error('Expected --name value pairs')
     options[rest[i].slice(2)] = rest[i + 1]
   }
-  if (!['ensure', 'send', 'wait', 'status', 'stop', 'archive', 'release-barrier', 'observe'].includes(action)) {
-    throw new Error('Use ensure|send|wait|status|stop|archive|release-barrier|observe')
+  if (!['ensure', 'send', 'wait', 'status', 'stop', 'archive', 'release-barrier', 'observe', 'reset-binding'].includes(action)) {
+    throw new Error('Use ensure|send|wait|status|stop|archive|release-barrier|observe|reset-binding')
   }
   if (!options.state || !options.ticket || !/^[A-Za-z0-9_-]+$/.test(options.ticket)) throw new Error('--state and a valid --ticket are required')
   const state = resolve(options.state)
@@ -152,9 +154,16 @@ export async function command(args) {
     if (action === 'release-barrier') {
       return await releaseWorkspaceBarrier({ options, file, binding, save })
     }
+    if (action === 'reset-binding') {
+      return await resetWorkspaceBinding({ config, file, binding, cli, save, remainingMs })
+    }
 
     if (action === 'stop') {
       if (!binding || binding.unboundBarrier) return { stopped: false, bound: false }
+      // A rotated successor binding waiting for its first launch has no running agent; never mark it cancelled on shutdown!
+      if (!binding.agentId && !binding.launchAttempted && Number(binding.creationGeneration ?? 0) > 0) {
+        return { stopped: false, bound: true, awaitingSuccessor: true }
+      }
       if (!binding.agentId) {
         const matches = await cli(['ls', '--all', '--global', '--label', `superagent-binding=${binding.label}`])
         if (matches.length > 1) throw new Error('Multiple agents match this Ticket; stop them explicitly')
@@ -188,6 +197,10 @@ export async function command(args) {
       const result = await cli(['send', binding.agentId, '--prompt-file', resolve(options['prompt-file']), '--behavior', 'steer', '--no-wait'])
       binding.requests[options.request] = result
       binding.cancelled = false
+      delete binding.recoveryFailed
+      delete binding.recoveryFailedKind
+      delete binding.recoveryFailedTarget
+      delete binding.recoveryFailedReason
       await save(file, binding)
       return { binding, result }
     }
@@ -227,6 +240,8 @@ export async function command(args) {
         binding.workspaceOwnership = 'created'
       }
       await save(file, binding)
+    } else if (binding.workspaceArchived || binding.archived) {
+      await recoverArchivedWorkspace({ config, file, binding, save, remainingMs })
     }
     const existing = await cli(['ls', '--all', '--global', '--label', `superagent-binding=${binding.label}`])
     if (existing.length > 1) throw new Error('Multiple agents match this Ticket; reconcile explicitly')

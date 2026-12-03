@@ -251,17 +251,35 @@ it('lazy-loads workspace inventory on Execution and lets an operator refresh, re
     actions: { reclaim: true, restore: false },
   }
   server.workspaces = {
-    summary: { totalTickets: 2, presentWorktrees: 2, reclaimedWorktrees: 0, totalWorktreeBytes: 4096, totalSnapshots: 1, totalSnapshotBytes: 1024, lastProbedAt: '2026-09-22T00:00:00Z' },
+    summary: {
+      totalTickets: 2,
+      presentWorktrees: 2,
+      reclaimedWorktrees: 0,
+      totalWorktreeBytes: 4096,
+      totalSnapshots: 1,
+      totalSnapshotBytes: 1024,
+      autoReclaimMode: 'dry-run',
+      autoReclaimCandidates: 1,
+      lastProbedAt: '2026-09-22T00:00:00Z',
+    },
     items: [
-      item,
+      { ...item, autoReclaimCandidate: true },
       {
         ...item,
         ticketId: 't-blocked',
         ticketTitle: '受阻工单',
-        paseo: { bound: true, ownership: 'unknown' as const, archived: false, agentStatus: 'running', checkedAt: '2026-09-22T00:00:00Z' },
+        paseo: {
+          bound: true,
+          ownership: 'unknown' as const,
+          archived: false,
+          agentStatus: 'running',
+          agentMissing: true,
+          uncertainRequests: ['req-42'],
+          checkedAt: '2026-09-22T00:00:00Z',
+        },
         blockers: ['paseo_ownership_unknown', 'paseo_agent_running', 'git_operation_in_progress'],
         redundantSnapshots: [],
-        actions: { reclaim: false, restore: false },
+        actions: { reclaim: false, restore: false, resetPaseoBinding: true },
       },
     ],
   }
@@ -279,7 +297,8 @@ it('lazy-loads workspace inventory on Execution and lets an operator refresh, re
   expect(text()).toContain('agent/demo-t0')
   expect(text()).toContain(zh.workspacePaseoBound)
   expect(text()).toContain(zh.workspaceCreatedAt)
-  expect(text()).toContain(zh.workspacePaseoRunning)
+  expect(text()).toContain(zh.workspacePaseoMissing)
+  expect(text()).toContain(zh.workspaceAutoCandidate)
   expect(text()).toContain(zh['workspaceBlocker.paseo_ownership_unknown'])
   expect(text()).toContain(zh['workspaceBlocker.paseo_agent_running'])
   expect(text()).toContain(zh['workspaceBlocker.git_operation_in_progress'])
@@ -292,6 +311,29 @@ it('lazy-loads workspace inventory on Execution and lets an operator refresh, re
 
   await click(zh.workspaceRefresh)
   expect(server.requests.some(request => request.path === 'workspaces/refresh' && request.method === 'POST')).toBe(true)
+
+  // Phase 2: Reset broken Paseo binding shows uncertain request warning and posts to reset route.
+  await click(zh.workspaceResetPaseo)
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain('req-42')
+  await click(zh.confirm)
+  expect(server.requests.find(request => request.path === 'tickets/t-blocked/workspace/paseo/reset')).toMatchObject({
+    method: 'POST',
+    body: { expectedGeneration: 2 },
+  })
+
+  // Phase 2: Batch reclaim button sends POST workspaces/reclaim-batch for reclaimable items.
+  await click(zh.workspaceBatchReclaim.replace('{count}', '1').replace('{size}', '2.0 KB'))
+  await click(zh.confirm)
+  expect(server.requests.find(request => request.path === 'workspaces/reclaim-batch')).toMatchObject({
+    method: 'POST',
+    body: { ticketIds: ['t0'] },
+  })
+
+  // Reset mock item back to present so single-ticket reclaim + snapshot delete assertions run cleanly.
+  server.workspaces.items[0]!.state = 'present'
+  server.workspaces.items[0]!.actions.reclaim = true
+  server.workspaces.items[0]!.generation = 2
+  await click(zh.workspaceRefresh)
 
   await click(zh.workspaceReclaim)
   await click(zh.confirm)
@@ -321,5 +363,25 @@ it('lazy-loads workspace inventory on Execution and lets an operator refresh, re
     method: 'POST',
     body: { expectedGeneration: 2 },
   })
+
+  // Phase 2: Execution settings saves worktree auto-reclaim mode and retention days,
+  // and handles pre-upgrade sessionStorage drafts missing the new retention fields.
+  sessionStorage.setItem('dsh-superagent/draft/master/executor', JSON.stringify({
+    revision: 0,
+    base: { model: null, maxWorkers: '3', directory: '', prepare: '', blockedCommands: 'gh-personal' },
+    value: { model: null, maxWorkers: '4', directory: '', prepare: '', blockedCommands: 'gh-personal' },
+  }))
+  await click(tab(zh['tab.settings']))
+  await click(find(zh['promptPart.runtime/work'], '.dt-settings-link'))
+  expect(field<HTMLInputElement>(zh.worktreeRetentionDays).value).toBe('7')
+  await click(zh['worktreeAutoReclaim.dry-run'])
+  await type(field<HTMLInputElement>(zh.worktreeRetentionDays), '14')
+  await click(zh.save)
+  expect(server.settings.executor).toMatchObject({
+    maxWorkers: 4,
+    worktreeAutoReclaim: 'dry-run',
+    worktreeRetentionDays: 14,
+  })
+  sessionStorage.removeItem('dsh-superagent/draft/master/executor')
   sessionStorage.removeItem('dsh-superagent:workspaces-open')
 })
