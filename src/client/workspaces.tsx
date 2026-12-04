@@ -1,8 +1,8 @@
 /** Managed Ticket worktree inventory and single-ticket manual dehydrate/restore controls. */
 import { useState, type ReactNode } from 'react'
 import { usePoll, type WorkspaceItemView, type WorkspacesView } from './api.ts'
-import { Button, DisclosureRow, Dot, Icon, Tag, type TagTone } from './controls.tsx'
-import { usePanel } from './provider.tsx'
+import { Button, DisclosureRow, Dot, Icon, Modal, Pill, Tag, type TagTone } from './controls.tsx'
+import { useAction, usePanel } from './provider.tsx'
 import { errorText, when } from './text.ts'
 import { ConfirmButton, Hint, KeyValues, LoadState, When } from './widgets.tsx'
 
@@ -120,7 +120,7 @@ function WorkspaceMeta({ item }: { item: WorkspaceItemView }) {
       {item.snapshotBytes > 0 && <span>{formatBytes(item.snapshotBytes)}</span>}
       {item.snapshotUniqueCopy && <Tag tone="warning">{t('workspaceUniqueCopy')}</Tag>}
       {paseoTag}
-      {item.createdAt && <span>{t('workspaceCreatedAt')} <When at={item.createdAt} /></span>}
+      {(item.updatedAt ?? item.endedAt ?? item.createdAt) && <span>{t('workspaceUpdatedAt')} <When at={item.updatedAt ?? item.endedAt ?? item.createdAt} /></span>}
     </div>
     {item.probedAt && item.directoryExists && <Hint>{t('workspaceGitSummary', {
       branch: item.branch ?? (item.detached ? 'HEAD (detached)' : '—'),
@@ -130,6 +130,67 @@ function WorkspaceMeta({ item }: { item: WorkspaceItemView }) {
     })}</Hint>}
     {item.blockers.length > 0 && <Hint>{t('workspaceBlockers', { reasons: item.blockers.map(code => formatBlocker(t, code)).join(sep) })}</Hint>}
     {item.lastError && <p className="dt-banner dt-danger dt-mono">{item.lastError}</p>}
+  </>
+}
+
+type BatchScope = '30' | '14' | '7' | '3' | 'all'
+const BATCH_SCOPES: readonly BatchScope[] = ['30', '14', '7', '3', 'all']
+const DAY_MS = 24 * 60 * 60 * 1000
+
+function BatchReclaimControl({ reclaimable, onDone }: { reclaimable: WorkspaceItemView[]; onDone: () => Promise<void> }) {
+  const { t, call, notify } = usePanel()
+  const [open, setOpen] = useState(false)
+  const [scope, setScope] = useState<BatchScope>('7')
+  const totalBytes = reclaimable.reduce((sum, item) => sum + item.directoryBytes, 0)
+  const nowMs = Date.now()
+  const selected = scope === 'all'
+    ? reclaimable
+    : reclaimable.filter(item => {
+        const atMs = Date.parse(item.updatedAt ?? item.endedAt ?? item.createdAt ?? '')
+        return Number.isFinite(atMs) && (nowMs - atMs) >= Number(scope) * DAY_MS
+      })
+  const selectedBytes = selected.reduce((sum, item) => sum + item.directoryBytes, 0)
+  const kept = reclaimable.length - selected.length
+  const runBatch = useAction(async () => {
+    if (!selected.length) return
+    const res = await call('POST workspaces/reclaim-batch', { body: { ticketIds: selected.map(item => item.ticketId) } })
+    await onDone()
+    notify(t('workspaceBatchReclaimDone', {
+      reclaimed: String(res.reclaimed.length),
+      size: formatBytes(res.freedBytes),
+      skipped: String(res.skipped.length),
+      failed: String(res.failed.length),
+    }))
+  })
+  const preview = scope === 'all'
+    ? t('workspaceBatchReclaimConfirm', { count: String(selected.length), size: formatBytes(selectedBytes) })
+    : selected.length > 0
+      ? t('workspaceBatchReclaimPreviewRange', {
+          count: String(selected.length),
+          size: formatBytes(selectedBytes),
+          days: scope,
+          kept: String(kept),
+        })
+      : t('workspaceBatchReclaimEmptyRange', { days: scope, kept: String(kept) })
+  return <>
+    <Button variant="outline" size="sm" icon={<Icon name="trash" size={14} />} onClick={() => setOpen(true)}>
+      {t('workspaceBatchReclaim', { count: String(reclaimable.length), size: formatBytes(totalBytes) })}
+    </Button>
+    <Modal open={open} onClose={() => setOpen(false)} title={t('workspaceBatchReclaimTitle')} closeLabel={t('close')}
+      description={t('workspaceBatchScopeLabel')}
+      footer={<>
+        <Button variant="ghost" onClick={() => setOpen(false)}>{t('cancel')}</Button>
+        <Button variant="primary" disabled={runBatch.busy || selected.length === 0}
+          onClick={() => { void runBatch.run().then(done => { if (done) setOpen(false) }) }}>{t('confirm')}</Button>
+      </>}>
+      <div className="dt-disclosure-body">
+        <div className="dt-filters">
+          {BATCH_SCOPES.map(option => <Pill key={option} active={scope === option}
+            onClick={() => setScope(option)}>{t(`workspaceBatchScope.${option}`)}</Pill>)}
+        </div>
+        <Hint>{preview}</Hint>
+      </div>
+    </Modal>
   </>
 }
 
@@ -144,17 +205,6 @@ function WorkspacesBody() {
   }
   const summary: WorkspacesView['summary'] | undefined = data?.summary
   const reclaimable = data?.items.filter(item => item.actions.reclaim) ?? []
-  const reclaimableBytes = reclaimable.reduce((sum, item) => sum + item.directoryBytes, 0)
-  const batchReclaim = async () => {
-    const res = await call('POST workspaces/reclaim-batch', { body: { ticketIds: reclaimable.map(item => item.ticketId) } })
-    await reload()
-    notify(t('workspaceBatchReclaimDone', {
-      reclaimed: String(res.reclaimed.length),
-      size: formatBytes(res.freedBytes),
-      skipped: String(res.skipped.length),
-      failed: String(res.failed.length),
-    }))
-  }
   return <div className="dt-disclosure-body">
     <div className="dt-row-meta">
       {summary && <span>{t('workspaceStorageSummary', {
@@ -169,11 +219,7 @@ function WorkspacesBody() {
       <Button variant="outline" size="sm" icon={<Icon name="refresh" size={14} />} disabled={refreshing} onClick={() => { void refresh() }}>
         {refreshing ? t('workspaceRefreshing') : t('workspaceRefresh')}
       </Button>
-      {reclaimable.length > 0 && <ConfirmButton variant="outline" icon="trash"
-        label={t('workspaceBatchReclaim', { count: String(reclaimable.length), size: formatBytes(reclaimableBytes) })}
-        title={t('workspaceBatchReclaimTitle')}
-        message={t('workspaceBatchReclaimConfirm', { count: String(reclaimable.length), size: formatBytes(reclaimableBytes) })}
-        onConfirm={batchReclaim} />}
+      {reclaimable.length > 0 && <BatchReclaimControl reclaimable={reclaimable} onDone={reload} />}
     </div>
     {summary && !summary.lastProbedAt && <Hint>{t('workspaceUnprobed')}</Hint>}
     <LoadState error={error} loading={!data} />

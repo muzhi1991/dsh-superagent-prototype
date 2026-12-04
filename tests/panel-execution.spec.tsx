@@ -224,11 +224,15 @@ it('sends one stop for a double click on Confirm', async () => {
 })
 
 it('lazy-loads workspace inventory on Execution and lets an operator refresh, reclaim, restore, and delete redundant snapshots', async () => {
+  const nowMs = Date.now()
+  const tenDaysAgo = new Date(nowMs - 10 * 24 * 60 * 60 * 1000).toISOString()
+  const twoDaysAgo = new Date(nowMs - 2 * 24 * 60 * 60 * 1000).toISOString()
   const item = {
     ticketId: 't0',
     ticketTitle: '旧工单',
     ticketOpen: false,
     createdAt: '2026-09-20T00:00:00Z',
+    updatedAt: tenDaysAgo,
     endedOutcome: 'stopped',
     state: 'present' as const,
     generation: 2,
@@ -250,12 +254,20 @@ it('lazy-loads workspace inventory on Execution and lets an operator refresh, re
     redundantSnapshots: [{ generation: 1, createdAt: '2026-09-21T00:00:00Z', bundleBytes: 512, mode: 'from_snapshot_head' as const }],
     actions: { reclaim: true, restore: false },
   }
+  const recentItem = {
+    ...item,
+    ticketId: 't-recent',
+    ticketTitle: '近期工单',
+    updatedAt: twoDaysAgo,
+    directoryBytes: 1024,
+    redundantSnapshots: [],
+  }
   server.workspaces = {
     summary: {
-      totalTickets: 2,
-      presentWorktrees: 2,
+      totalTickets: 3,
+      presentWorktrees: 3,
       reclaimedWorktrees: 0,
-      totalWorktreeBytes: 4096,
+      totalWorktreeBytes: 5120,
       totalSnapshots: 1,
       totalSnapshotBytes: 1024,
       autoReclaimMode: 'dry-run',
@@ -264,6 +276,7 @@ it('lazy-loads workspace inventory on Execution and lets an operator refresh, re
     },
     items: [
       { ...item, autoReclaimCandidate: true },
+      recentItem,
       {
         ...item,
         ticketId: 't-blocked',
@@ -296,7 +309,7 @@ it('lazy-loads workspace inventory on Execution and lets an operator refresh, re
   expect(text()).toContain('2.0 KB')
   expect(text()).toContain('agent/demo-t0')
   expect(text()).toContain(zh.workspacePaseoBound)
-  expect(text()).toContain(zh.workspaceCreatedAt)
+  expect(text()).toContain(zh.workspaceUpdatedAt)
   expect(text()).toContain(zh.workspacePaseoMissing)
   expect(text()).toContain(zh.workspaceAutoCandidate)
   expect(text()).toContain(zh['workspaceBlocker.paseo_ownership_unknown'])
@@ -321,12 +334,41 @@ it('lazy-loads workspace inventory on Execution and lets an operator refresh, re
     body: { expectedGeneration: 2 },
   })
 
-  // Phase 2: Batch reclaim button sends POST workspaces/reclaim-batch for reclaimable items.
-  await click(zh.workspaceBatchReclaim.replace('{count}', '1').replace('{size}', '2.0 KB'))
+  // Phase 2: Batch reclaim modal offers 30/14/7/3d retention scopes + All, disables Confirm when range is empty,
+  // and sends only the tickets matching the chosen scope (`7d` keeps `t-recent` and reclaims only `t0`).
+  await click(zh.workspaceBatchReclaim.replace('{count}', '2').replace('{size}', '3.0 KB'))
+  const dialog = document.querySelector('[role="dialog"]')!
+  for (const label of [
+    zh['workspaceBatchScope.30'],
+    zh['workspaceBatchScope.14'],
+    zh['workspaceBatchScope.7'],
+    zh['workspaceBatchScope.3'],
+    zh['workspaceBatchScope.all'],
+  ]) {
+    expect(dialog.textContent).toContain(label)
+  }
+  // 30d retention matches 0 items -> Confirm button disabled!
+  await click(zh['workspaceBatchScope.30'])
+  expect(find(zh.confirm).hasAttribute('disabled')).toBe(true)
+  // 7d retention matches ONLY `t0` (10 days old), keeping `t-recent` (2 days old)!
+  await click(zh['workspaceBatchScope.7'])
+  expect(find(zh.confirm).hasAttribute('disabled')).toBe(false)
   await click(zh.confirm)
   expect(server.requests.find(request => request.path === 'workspaces/reclaim-batch')).toMatchObject({
     method: 'POST',
     body: { ticketIds: ['t0'] },
+  })
+  // Selecting `全部可回收` includes BOTH `t0` (reset below) and `t-recent`!
+  server.workspaces.items[0]!.state = 'present'
+  server.workspaces.items[0]!.actions.reclaim = true
+  server.workspaces.items[0]!.generation = 2
+  await click(zh.workspaceRefresh)
+  await click(zh.workspaceBatchReclaim.replace('{count}', '2').replace('{size}', '3.0 KB'))
+  await click(zh['workspaceBatchScope.all'])
+  await click(zh.confirm)
+  expect(server.requests.filter(request => request.path === 'workspaces/reclaim-batch').at(-1)).toMatchObject({
+    method: 'POST',
+    body: { ticketIds: ['t0', 't-recent'] },
   })
 
   // Reset mock item back to present so single-ticket reclaim + snapshot delete assertions run cleanly.

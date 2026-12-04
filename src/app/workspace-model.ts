@@ -164,6 +164,7 @@ export interface WorkspaceItemView {
   ticketTitle: string
   ticketOpen: boolean
   createdAt: string
+  updatedAt: string
   endedOutcome?: string
   endedAt?: string
   endedObservedAt?: string

@@ -46,8 +46,8 @@ const git = (cwd: string, args: string[]) => execFileSync('git', args, {
   },
 }).trim()
 
-function makeTicket(id: string, directory: string, ended?: Ticket['ended']): Ticket {
-  const at = '2026-11-30T00:00:00.000Z'
+function makeTicket(id: string, directory: string, ended?: Ticket['ended'], updatedAt?: string): Ticket {
+  const at = ended?.at ?? '2026-11-30T00:00:00.000Z'
   return {
     id,
     title: `Ticket ${id}`,
@@ -58,7 +58,7 @@ function makeTicket(id: string, directory: string, ended?: Ticket['ended']): Tic
     inputs: [],
     undelivered: [],
     createdAt: at,
-    updatedAt: at,
+    updatedAt: updatedAt ?? at,
     origin: { triggerId: `tr-${id}`, triggerIds: [`tr-${id}`] },
     execution: { name: `demo-${id.slice(0, 12)}`, directory, assignment: 'work' },
     ...(ended ? { ended } : {}),
@@ -711,6 +711,17 @@ describe('Workspaces lifecycle manager', () => {
       ...snapRec,
       snapshots: snapRec.snapshots!.map(s => ({ ...s, createdAt: '2026-10-15T00:00:00.000Z' })),
     })
+
+    // Ticket whose `ended.at` is old (10d ago) but `updatedAt` was refreshed 2d ago MUST NOT be auto-reclaimed yet!
+    const postUpdateId = 'bb3500003535eeee'
+    const wtPostUpdate = join(f.workRoot, `demo-${postUpdateId.slice(0, 12)}`)
+    git(f.base, ['worktree', 'add', '-b', `agent/demo-${postUpdateId.slice(0, 12)}`, wtPostUpdate, 'origin/HEAD'])
+    f.store.tickets.save(makeTicket(
+      postUpdateId,
+      wtPostUpdate,
+      { at: '2026-11-20T00:00:00.000Z', by: 'executor', outcome: 'completed' },
+      '2026-11-29T00:00:00.000Z',
+    ))
 
     // 1. Mode `off` -> zero work
     expect((await ws.runAutoSweep()).mode).toBe('off')

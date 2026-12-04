@@ -147,10 +147,20 @@ export interface WorkspacesHost {
   nowMs?: () => number
 }
 
-function isRetentionElapsed(endedAt: string | undefined, retentionDays: number, nowMs: number): boolean {
-  if (!endedAt) return false
-  const endedMs = Date.parse(endedAt)
-  return Number.isFinite(endedMs) && (nowMs - endedMs) >= retentionDays * DAY_MS
+function ticketLastActivityAt(ticket: Pick<Ticket, 'updatedAt' | 'ended'>): string | undefined {
+  const updatedMs = Date.parse(ticket.updatedAt)
+  const endedMs = ticket.ended?.at ? Date.parse(ticket.ended.at) : Number.NaN
+  if (Number.isFinite(updatedMs) && Number.isFinite(endedMs)) {
+    return updatedMs >= endedMs ? ticket.updatedAt : ticket.ended!.at
+  }
+  if (Number.isFinite(updatedMs)) return ticket.updatedAt
+  return ticket.ended?.at
+}
+
+function isRetentionElapsed(lastActivityAt: string | undefined, retentionDays: number, nowMs: number): boolean {
+  if (!lastActivityAt) return false
+  const atMs = Date.parse(lastActivityAt)
+  return Number.isFinite(atMs) && (nowMs - atMs) >= retentionDays * DAY_MS
 }
 
 function historyFromPlan(plan: RecoveryPlan, override?: Partial<SnapshotHistoryEntry>): SnapshotHistoryEntry | undefined {
@@ -1103,16 +1113,18 @@ export class Workspaces {
     )
     const autoMode = executor.worktreeAutoReclaim ?? 'off'
     const retentionDays = executor.worktreeRetentionDays ?? 7
+    const lastActivityAt = ticketLastActivityAt(ticket) ?? ticket.updatedAt
     const autoReclaimCandidate = autoMode !== 'off'
       && canReclaim
       && Boolean(probe)
-      && isRetentionElapsed(ticket.ended?.at, retentionDays, this.currentMs())
+      && isRetentionElapsed(lastActivityAt, retentionDays, this.currentMs())
 
     return {
       ticketId: ticket.id,
       ticketTitle: ticket.title,
       ticketOpen: open,
       createdAt: ticket.createdAt,
+      updatedAt: lastActivityAt,
       ...(ticket.ended ? { endedOutcome: ticket.ended.outcome, endedAt: ticket.ended.at } : {}),
       ...(record?.endedObservedAt ? { endedObservedAt: record.endedObservedAt } : {}),
       directory,
@@ -1155,7 +1167,7 @@ export class Workspaces {
     if (this.stopping || !ticket || liveTicket(ticket)) return false
     const settings = this.host.store.settings()
     if (settings.paused || settings.executor.worktreeAutoReclaim !== 'auto') return false
-    return isRetentionElapsed(ticket.ended?.at, settings.executor.worktreeRetentionDays ?? 7, this.currentMs())
+    return isRetentionElapsed(ticketLastActivityAt(ticket), settings.executor.worktreeRetentionDays ?? 7, this.currentMs())
   }
 
   /**
@@ -1461,7 +1473,7 @@ export class Workspaces {
         const targetSet = ticketIds !== undefined ? new Set(ticketIds) : undefined
         const candidates = refreshed.items
           .filter(item => !targetSet || targetSet.has(item.ticketId))
-          .sort((a, b) => (Date.parse(a.endedAt ?? '') || 0) - (Date.parse(b.endedAt ?? '') || 0))
+          .sort((a, b) => (Date.parse(a.updatedAt ?? a.endedAt ?? '') || 0) - (Date.parse(b.updatedAt ?? b.endedAt ?? '') || 0))
 
         const result: BatchReclaimResult = { attempted: 0, reclaimed: [], skipped: [...preSkipped], failed: [], freedBytes: 0 }
         for (const item of candidates) {
@@ -1566,8 +1578,8 @@ export class Workspaces {
           const liveSettings = this.host.store.settings()
           const retentionDays = liveSettings.executor.worktreeRetentionDays ?? 7
           const eligible = views
-            .filter(item => item.actions.reclaim && isRetentionElapsed(item.endedAt, retentionDays, this.currentMs()))
-            .sort((a, b) => (Date.parse(a.endedAt ?? '') || 0) - (Date.parse(b.endedAt ?? '') || 0))
+            .filter(item => item.actions.reclaim && isRetentionElapsed(item.updatedAt ?? item.endedAt, retentionDays, this.currentMs()))
+            .sort((a, b) => (Date.parse(a.updatedAt ?? a.endedAt ?? '') || 0) - (Date.parse(b.updatedAt ?? b.endedAt ?? '') || 0))
           this.lastAutoSweepAt = new Date(nowMs).toISOString()
           return {
             mode: 'dry-run',
@@ -1582,8 +1594,8 @@ export class Workspaces {
         const liveSettings = this.host.store.settings()
         const retentionDays = liveSettings.executor.worktreeRetentionDays ?? 7
         const eligible = refreshed.items
-          .filter(item => item.actions.reclaim && isRetentionElapsed(item.endedAt, retentionDays, this.currentMs()))
-          .sort((a, b) => (Date.parse(a.endedAt ?? '') || 0) - (Date.parse(b.endedAt ?? '') || 0))
+          .filter(item => item.actions.reclaim && isRetentionElapsed(item.updatedAt ?? item.endedAt, retentionDays, this.currentMs()))
+          .sort((a, b) => (Date.parse(a.updatedAt ?? a.endedAt ?? '') || 0) - (Date.parse(b.updatedAt ?? b.endedAt ?? '') || 0))
 
         const result: AutoSweepResult = {
           mode: 'auto',
