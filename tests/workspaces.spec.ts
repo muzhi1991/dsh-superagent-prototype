@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -2205,4 +2205,616 @@ describe('Workspaces lifecycle manager', () => {
     expect(resetMock).toHaveBeenCalledOnce()
     expect(f.quiesceTicket).toHaveBeenCalledWith(id, 'paseo successor reset')
   })
+
+  it('batch reclaim enforces server-side retention & generation lock inside per-ticket locks and never expands frozen targets', async () => {
+    const f = setupFixture()
+    const nowMs = Date.parse('2026-12-04T00:00:00.000Z')
+    const oldAt = '2026-11-20T00:00:00.000Z'
+    const oldAt2 = '2026-11-21T00:00:00.000Z'
+    const oldAt3 = '2026-11-22T00:00:00.000Z'
+    const oldAt4 = '2026-11-23T00:00:00.000Z'
+    const recentAt = '2026-12-02T00:00:00.000Z'
+
+    const idOk = 'bb1100001111aaaa'
+    const idUpdatedQueued = 'bb2200002222bbbb'
+    const idGenChanged = 'bb3300003333cccc'
+    const idUpdatedMidReclaim = 'bb4400004444dddd'
+    const idAddedLater = 'bb5500005555eeee'
+
+    const makeWt = (id: string, at: string) => {
+      const wt = join(f.workRoot, `wt-${id}`)
+      git(f.base, ['worktree', 'add', '-b', `agent/demo-${id.slice(0, 12)}`, wt, 'origin/HEAD'])
+      writeFileSync(join(wt, 'work.txt'), `data-${id}\n`)
+      f.store.tickets.save(makeTicket(id, wt, { at, by: 'executor', outcome: 'completed' }, at))
+      return wt
+    }
+    const wtOk = makeWt(idOk, oldAt)
+    const wtUpdatedQueued = makeWt(idUpdatedQueued, oldAt2)
+    const wtGenChanged = makeWt(idGenChanged, oldAt3)
+    const wtUpdatedMidReclaim = makeWt(idUpdatedMidReclaim, oldAt4)
+
+    let mutatedDuringBatch = false
+    const ws = new Workspaces({
+      store: f.store,
+      machine: { stateDir: f.stateDir },
+      nowMs: () => nowMs,
+      quiesceTicket: async (ticketId, reason) => {
+        if (ticketId === idOk && reason === 'workspace reclaim' && !mutatedDuringBatch) {
+          mutatedDuringBatch = true
+          // 1) Queued ticket receives fresh activity inside the 7-day retention window.
+          const t2 = f.store.tickets.get(idUpdatedQueued)!
+          f.store.tickets.save({ ...t2, updatedAt: recentAt })
+          // 2) Queued ticket changes workspace generation while waiting.
+          const rec3 = f.store.workspaces.get(idGenChanged)!
+          f.store.workspaces.save({ ...rec3, generation: rec3.generation + 1 })
+          // 3) A brand-new eligible ticket appears AFTER batch start -> must NOT be added to the frozen batch.
+          makeWt(idAddedLater, oldAt)
+        }
+        if (ticketId === idUpdatedMidReclaim && reason === 'workspace reclaim recheck') {
+          // 4) Ticket becomes active inside the retention window DURING Step 1/Step 2 of reclaim -> must revert cleanly!
+          const t4 = f.store.tickets.get(idUpdatedMidReclaim)!
+          f.store.tickets.save({ ...t4, updatedAt: recentAt })
+        }
+      },
+      verifyDirectory: async () => {},
+      observePaseo: async () => ({ bound: false, checkedAt: new Date(nowMs).toISOString() }),
+      archivePaseo: async () => ({ archived: false }),
+      releasePaseoBarrier: async () => {},
+    })
+
+    await ws.refresh()
+    const started = ws.startReclaimBatch({ retentionDays: 7 })
+    expect(started.status).toBe('running')
+    expect(started.total).toBe(4)
+    expect(started.retentionDays).toBe(7)
+    // Concurrent batch start must fail with 409 without clobbering active batch.
+    expect(() => ws.startReclaimBatch({ retentionDays: 7 })).toThrow(WorkspaceConflictError)
+
+    await vi.waitFor(() => {
+      expect(ws.list().operations?.batch?.status).toBe('completed')
+    }, { timeout: 10_000 })
+    const finalView = ws.list()
+    const finalBatch = finalView.operations?.batch!
+    expect(finalBatch.status).toBe('completed')
+    expect(finalBatch.done).toBe(4)
+    expect(finalBatch.total).toBe(4)
+    expect(finalBatch.reclaimed).toEqual([idOk])
+    expect(finalBatch.failed).toEqual([])
+    expect(finalBatch.skipped).toEqual(expect.arrayContaining([
+      { ticketId: idUpdatedQueued, reason: 'retention_window_not_elapsed' },
+      expect.objectContaining({ ticketId: idGenChanged, reason: expect.stringContaining('generation mismatch') }),
+      { ticketId: idUpdatedMidReclaim, reason: 'retention_window_not_elapsed' },
+    ]))
+    expect(existsSync(wtOk)).toBe(false)
+    expect(existsSync(wtUpdatedQueued)).toBe(true)
+    expect(existsSync(wtGenChanged)).toBe(true)
+    expect(existsSync(wtUpdatedMidReclaim)).toBe(true)
+    // Ticket added after batch started was never touched.
+    expect(ws.item(idAddedLater)?.state).toBe('present')
+  }, 15_000)
+
+  it('stopReclaimBatch finishes the current in-flight ticket atomically and never starts remaining tickets', async () => {
+    const f = setupFixture()
+    const id1 = 'cc1100001111aaaa', id2 = 'cc2200002222bbbb', id3 = 'cc3300003333cccc'
+    const wts: Record<string, string> = {}
+    for (const [id, at] of [
+      [id1, '2026-11-10T00:00:00.000Z'],
+      [id2, '2026-11-11T00:00:00.000Z'],
+      [id3, '2026-11-12T00:00:00.000Z'],
+    ] as const) {
+      const wt = join(f.workRoot, `wt-${id}`)
+      git(f.base, ['worktree', 'add', '-b', `agent/demo-${id.slice(0, 12)}`, wt, 'origin/HEAD'])
+      writeFileSync(join(wt, 'item.txt'), id)
+      f.store.tickets.save(makeTicket(id, wt, { at, by: 'executor', outcome: 'completed' }, at))
+      wts[id] = wt
+    }
+
+    let enteredFirst!: () => void
+    const firstEntered = new Promise<void>(resolve => { enteredFirst = resolve })
+    let releaseFirst!: () => void
+    const firstGate = new Promise<void>(resolve => { releaseFirst = resolve })
+    const quiesced: string[] = []
+
+    const ws = new Workspaces({
+      store: f.store,
+      machine: { stateDir: f.stateDir },
+      quiesceTicket: async (ticketId, reason) => {
+        if (reason === 'workspace reclaim') quiesced.push(ticketId)
+        if (ticketId === id1 && reason === 'workspace reclaim') {
+          enteredFirst()
+          await firstGate
+        }
+      },
+      verifyDirectory: async () => {},
+      observePaseo: async () => ({ bound: false, checkedAt: new Date().toISOString() }),
+      archivePaseo: async () => ({ archived: false }),
+      releasePaseoBarrier: async () => {},
+    })
+
+    const started = ws.startReclaimBatch({ retentionDays: null })
+    expect(started.status).toBe('running')
+    expect(started.total).toBe(3)
+    await firstEntered
+
+    // Mismatched operationId does NOT stop the running batch.
+    expect(ws.stopReclaimBatch('batch-wrong-id').stopping).toBe(false)
+    expect(ws.list().operations?.batch?.status).toBe('running')
+
+    // Matching operationId transitions to `stopping` while `id1` finishes atomically.
+    const stopRes = ws.stopReclaimBatch(started.operationId)
+    expect(stopRes.stopping).toBe(true)
+    expect(stopRes.batch?.status).toBe('stopping')
+
+    releaseFirst()
+    await ws.drain()
+
+    const doneBatch = ws.list().operations?.batch!
+    expect(doneBatch.status).toBe('stopped')
+    expect(doneBatch.done).toBe(1)
+    expect(doneBatch.total).toBe(3)
+    expect(doneBatch.reclaimed).toEqual([id1])
+    expect(doneBatch.skipped).toEqual([])
+    expect(doneBatch.failed).toEqual([])
+    expect(quiesced).toEqual([id1])
+    expect(existsSync(wts[id1]!)).toBe(false)
+    expect(existsSync(wts[id2]!)).toBe(true)
+    expect(existsSync(wts[id3]!)).toBe(true)
+    expect(ws.item(id1)?.state).toBe('reclaimed')
+    expect(ws.item(id2)?.state).toBe('present')
+    expect(ws.item(id3)?.state).toBe('present')
+  }, 15_000)
+
+  it('starts refresh, reclaim, and restore asynchronously (<1s) with mutual exclusion, capabilities, and localized display labels', async () => {
+    const f = setupFixture()
+    const id = 'dd1100001111aaaa'
+    const wt = join(f.workRoot, `wt-${id}`)
+    git(f.base, ['worktree', 'add', '-b', `agent/demo-${id.slice(0, 12)}`, wt, 'origin/HEAD'])
+    writeFileSync(join(wt, 'file.txt'), 'content\n')
+    f.store.tickets.save(makeTicket(id, wt, { at: '2026-11-10T00:00:00.000Z', by: 'executor', outcome: 'completed' }))
+
+    let releaseProbe!: () => void
+    let gateProbe = false
+    const probeGate = new Promise<void>(resolve => { releaseProbe = resolve })
+    let releaseReclaim!: () => void
+    let gateReclaim = false
+    const reclaimGate = new Promise<void>(resolve => { releaseReclaim = resolve })
+    let releaseRestore!: () => void
+    let gateRestore = false
+    const restoreGate = new Promise<void>(resolve => { releaseRestore = resolve })
+
+    const ws = new Workspaces({
+      store: f.store,
+      machine: { stateDir: f.stateDir },
+      quiesceTicket: async (_ticketId, reason) => {
+        if (gateReclaim && reason === 'workspace reclaim') await reclaimGate
+      },
+      verifyDirectory: async () => {
+        if (gateRestore) await restoreGate
+      },
+      observePaseo: async () => {
+        if (gateProbe) await probeGate
+        return { bound: true, workspaceId: 'wks_1', ownership: 'created', archived: false, agentStatus: 'idle', checkedAt: new Date().toISOString() }
+      },
+      archivePaseo: async () => ({ archived: true, barrierSet: true }),
+      releasePaseoBarrier: async () => {},
+    })
+
+    // 1) Async refresh returns immediately while probe blocks on deferred gate, and coalesces duplicate calls.
+    gateProbe = true
+    const refOp = ws.startRefresh(id)
+    expect(refOp.status).toBe('running')
+    expect(refOp.ticketId).toBe(id)
+    expect(ws.startRefresh(id).operationId).toBe(refOp.operationId)
+    expect(ws.list().operations?.refresh?.status).toBe('running')
+    expect(ws.item(id)?.refresh?.operationId).toBe(refOp.operationId)
+    releaseProbe()
+    await ws.drain()
+    // Re-enable manager after drain by constructing a fresh instance on the same store to test async reclaim/restore + display.
+    const ws2 = new Workspaces({
+      store: f.store,
+      machine: { stateDir: f.stateDir },
+      quiesceTicket: async (_ticketId, reason) => {
+        if (gateReclaim && reason === 'workspace reclaim') await reclaimGate
+      },
+      verifyDirectory: async () => {
+        if (gateRestore) await restoreGate
+      },
+      observePaseo: async () => ({ bound: true, workspaceId: 'wks_1', ownership: 'created', archived: false, agentStatus: 'idle', checkedAt: new Date().toISOString() }),
+      archivePaseo: async () => ({ archived: true, barrierSet: true }),
+      releasePaseoBarrier: async () => {},
+    })
+
+    const listView = ws2.list()
+    expect(listView.capabilities).toEqual({ batchReclaim: true, asyncOperations: true, displayText: true })
+    expect(listView.summary.display?.autoReclaimMode).toEqual({ zh: '关闭', en: 'Off' })
+    const itemBefore = ws2.item(id)!
+    expect(itemBefore.capabilities).toEqual({ batchReclaim: true, asyncOperations: true, displayText: true })
+    expect(itemBefore.display).toEqual({
+      state: { zh: '磁盘就绪', en: 'Present' },
+      paseo: { zh: 'Paseo 未归档（空闲）', en: 'Paseo unarchived (idle)' },
+      blockers: [],
+    })
+
+    // 2) Async reclaim returns immediately with `state: 'reclaiming'` and blocks concurrent reclaim with 409.
+    gateReclaim = true
+    const recStart = ws2.startReclaim(id, itemBefore.generation)
+    expect(recStart.state).toBe('reclaiming')
+    expect(() => ws2.startReclaim(id, recStart.generation)).toThrow(WorkspaceConflictError)
+    expect(ws2.item(id)?.lastOperation).toMatchObject({ operationId: recStart.operationId, kind: 'reclaim', status: 'running' })
+    releaseReclaim()
+    await vi.waitFor(() => {
+      expect(ws2.item(id)?.state).toBe('reclaimed')
+    })
+    const reclaimedItem = ws2.item(id)!
+    expect(reclaimedItem.lastOperation).toMatchObject({ operationId: recStart.operationId, kind: 'reclaim', status: 'completed' })
+    expect(reclaimedItem.display?.state).toEqual({ zh: '已回收', en: 'Reclaimed' })
+    expect(reclaimedItem.display?.recoveryMode).toBeDefined()
+
+    // 3) Async restore returns immediately with `state: 'restoring'` and blocks concurrent restore with 409.
+    gateRestore = true
+    const restStart = ws2.startRestore(id, reclaimedItem.generation)
+    expect(restStart.state).toBe('restoring')
+    expect(() => ws2.startRestore(id, restStart.generation)).toThrow(WorkspaceConflictError)
+    expect(ws2.item(id)?.lastOperation).toMatchObject({ operationId: restStart.operationId, kind: 'restore', status: 'running' })
+    releaseRestore()
+    await vi.waitFor(() => {
+      expect(ws2.item(id)?.state).toBe('present')
+    })
+    expect(ws2.item(id)?.lastOperation).toMatchObject({ operationId: restStart.operationId, kind: 'restore', status: 'completed' })
+  }, 15_000)
+
+  it('rejects startReclaimBatch with 409 while an auto-sweep is active, and reverts async startReclaim cleanly on pre-barrier ownership failure', async () => {
+    const f = setupFixture()
+    const idSweep = 'ee1100001111aaaa'
+    const wtSweep = join(f.workRoot, `wt-${idSweep}`)
+    git(f.base, ['worktree', 'add', '-b', `agent/demo-${idSweep.slice(0, 12)}`, wtSweep, 'origin/HEAD'])
+    f.store.tickets.save(makeTicket(idSweep, wtSweep, { at: '2026-11-01T00:00:00.000Z', by: 'executor', outcome: 'completed' }))
+    const curSettings = f.store.settings()
+    f.store.saveSettings({ ...curSettings, executor: { ...curSettings.executor, worktreeAutoReclaim: 'dry-run', worktreeRetentionDays: 7 } })
+
+    let sweepStarted!: () => void
+    const sweepEntered = new Promise<void>(resolve => { sweepStarted = resolve })
+    let releaseSweep!: () => void
+    const sweepGate = new Promise<void>(resolve => { releaseSweep = resolve })
+
+    const ws = new Workspaces({
+      store: f.store,
+      machine: { stateDir: f.stateDir },
+      quiesceTicket: async () => {},
+      verifyDirectory: async () => {},
+      observePaseo: async () => {
+        sweepStarted()
+        await sweepGate
+        return { bound: false, checkedAt: new Date().toISOString() }
+      },
+      archivePaseo: async () => ({ archived: false }),
+      releasePaseoBarrier: async () => {},
+    })
+
+    const sweepPromise = ws.runAutoSweep()
+    await sweepEntered
+    expect(() => ws.startReclaimBatch({ retentionDays: 7 })).toThrow(WorkspaceConflictError)
+    releaseSweep()
+    await sweepPromise
+
+    // Async startReclaim on a non-worktree directory reverts cleanly to `present` (NOT `broken/directory_lost_before_approval`).
+    const idBad = 'ee2200002222bbbb'
+    const plainDir = join(f.workRoot, `plain-${idBad}`)
+    mkdirSync(plainDir, { recursive: true })
+    f.store.tickets.save(makeTicket(idBad, plainDir, { at: '2026-11-01T00:00:00.000Z', by: 'executor', outcome: 'completed' }))
+    const badStart = ws.startReclaim(idBad, 0)
+    expect(badStart.state).toBe('reclaiming')
+    await vi.waitFor(() => {
+      expect(ws.item(idBad)?.lastOperation?.status).toBe('failed')
+    })
+    const badAfter = ws.item(idBad)!
+    expect(badAfter.state).toBe('present')
+    expect(badAfter.brokenReason).toBeUndefined()
+    expect(badAfter.lastError).toContain('ownership verification')
+    expect(badAfter.generation).toBeGreaterThan(badStart.generation)
+    expect(existsSync(plainDir)).toBe(true)
+  }, 15_000)
+
+  it('preserves retryable barrier_release_failed across async startRestore failure and crash reconcile', async () => {
+    const f = setupFixture()
+    const id = 'ff1100001111aaaa'
+    const wt = join(f.workRoot, `wt-${id}`)
+    git(f.base, ['worktree', 'add', '-b', `agent/demo-${id.slice(0, 12)}`, wt, 'origin/HEAD'])
+    writeFileSync(join(wt, 'note.txt'), 'keep me\n')
+    f.store.tickets.save(makeTicket(id, wt, { at: '2026-11-01T00:00:00.000Z', by: 'executor', outcome: 'completed' }))
+
+    let failBarrier = true
+    const ws = new Workspaces({
+      store: f.store,
+      machine: { stateDir: f.stateDir },
+      quiesceTicket: async () => {},
+      verifyDirectory: async () => {},
+      observePaseo: async () => ({ bound: true, workspaceId: 'wks_ff', ownership: 'created', archived: false, checkedAt: new Date().toISOString() }),
+      archivePaseo: async () => ({ archived: true, barrierSet: true }),
+      releasePaseoBarrier: async () => {
+        if (failBarrier) throw new Error('paseo daemon unreachable')
+      },
+    })
+
+    await ws.reclaim(id, 0)
+    const reclaimedGen = ws.item(id)!.generation
+    await expect(ws.restore(id, reclaimedGen)).rejects.toThrow('paseo daemon unreachable')
+    const brokenRec = ws.item(id)!
+    expect(brokenRec.state).toBe('broken')
+    expect(brokenRec.brokenReason).toBe('barrier_release_failed')
+    expect(brokenRec.actions.restore).toBe(true)
+
+    // Retry async startRestore while barrier release still fails -> cleanly returns to retryable `broken(barrier_release_failed)`.
+    const retryStart = ws.startRestore(id, brokenRec.generation)
+    expect(retryStart.state).toBe('restoring')
+    await vi.waitFor(() => {
+      expect(ws.item(id)?.lastOperation?.status).toBe('failed')
+    })
+    const afterRetryFail = ws.item(id)!
+    expect(afterRetryFail.state).toBe('broken')
+    expect(afterRetryFail.brokenReason).toBe('barrier_release_failed')
+    expect(afterRetryFail.actions.restore).toBe(true)
+
+    // Simulate crash while `state === 'restoring'` during a barrier retry -> reconcile preserves `barrier_release_failed`.
+    const stored = f.store.workspaces.get(id)!
+    f.store.workspaces.save({ ...stored, state: 'restoring', operationPhase: 'restoring', operationId: 'release-crash' })
+    await ws.reconcile()
+    expect(ws.item(id)?.state).toBe('broken')
+    expect(ws.item(id)?.brokenReason).toBe('barrier_release_failed')
+
+    // Now barrier release succeeds -> async startRestore completes cleanly to `present`!
+    failBarrier = false
+    const finalStart = ws.startRestore(id, ws.item(id)!.generation)
+    expect(finalStart.state).toBe('restoring')
+    await vi.waitFor(() => {
+      expect(ws.item(id)?.state).toBe('present')
+    })
+    expect(ws.item(id)?.lastOperation?.status).toBe('completed')
+  }, 15_000)
+
+  it('review regressions: all-pre-skipped batches release mutex, pre-barrier EACCES reverts reclaiming, Step 2/3 verify claimedGen, and legacy all re-probes cleared blockers', async () => {
+    const f = setupFixture()
+    const nowMs = Date.parse('2026-12-04T00:00:00.000Z')
+    const oldAt = '2026-11-20T00:00:00.000Z'
+    const recentAt = '2026-12-02T00:00:00.000Z'
+
+    const idOpen = '1111aaaa00001111'
+    const idEnded = '2222bbbb00002222'
+    const idRecent = '3333cccc00003333'
+    const wtOpen = join(f.workRoot, `wt-${idOpen}`)
+    const wtEnded = join(f.workRoot, `wt-${idEnded}`)
+    const wtRecent = join(f.workRoot, `wt-${idRecent}`)
+    for (const [id, wt, ended, at] of [
+      [idOpen, wtOpen, undefined, oldAt],
+      [idEnded, wtEnded, { at: oldAt, by: 'executor' as const, outcome: 'completed' as const }, oldAt],
+      [idRecent, wtRecent, { at: recentAt, by: 'executor' as const, outcome: 'completed' as const }, recentAt],
+    ] as const) {
+      git(f.base, ['worktree', 'add', '-b', `agent/demo-${id.slice(0, 12)}`, wt, 'origin/HEAD'])
+      writeFileSync(join(wt, 'a.txt'), id)
+      f.store.tickets.save(makeTicket(id, wt, ended, at))
+    }
+
+    const cur = f.store.settings()
+    f.store.saveSettings({ ...cur, executor: { ...cur.executor, worktreeAutoReclaim: 'dry-run', worktreeRetentionDays: 7 } })
+
+    let paseoRunning = true
+    let injectStep2GenBump = false
+    let injectStep3GenBump = false
+    let addedDuringLegacyAll = false
+    const idAddedAfterAll = '4444dddd00004444'
+
+    const ws = new Workspaces({
+      store: f.store,
+      machine: { stateDir: f.stateDir },
+      nowMs: () => nowMs,
+      quiesceTicket: async (ticketId, reason) => {
+        if (injectStep2GenBump && reason === 'workspace reclaim recheck') {
+          injectStep2GenBump = false
+          const rec = f.store.workspaces.get(ticketId)!
+          f.store.workspaces.save({ ...rec, generation: rec.generation + 10 })
+        }
+        if (injectStep3GenBump && reason === 'workspace reclaim approval') {
+          injectStep3GenBump = false
+          const rec = f.store.workspaces.get(ticketId)!
+          f.store.workspaces.save({ ...rec, generation: rec.generation + 10 })
+        }
+        if (addedDuringLegacyAll && reason === 'workspace reclaim') {
+          addedDuringLegacyAll = false
+          const wtNew = join(f.workRoot, `wt-${idAddedAfterAll}`)
+          git(f.base, ['worktree', 'add', '-b', `agent/demo-${idAddedAfterAll.slice(0, 12)}`, wtNew, 'origin/HEAD'])
+          f.store.tickets.save(makeTicket(idAddedAfterAll, wtNew, { at: oldAt, by: 'executor', outcome: 'completed' }, oldAt))
+        }
+      },
+      verifyDirectory: async () => {},
+      observePaseo: async () => ({
+        bound: true,
+        workspaceId: 'wks_reg',
+        ownership: 'created',
+        archived: false,
+        agentStatus: paseoRunning ? 'running' : 'idle',
+        checkedAt: new Date(nowMs).toISOString(),
+      }),
+      archivePaseo: async () => ({ archived: true, barrierSet: true }),
+      releasePaseoBarrier: async () => {},
+    })
+
+    // P1 #1: All-pre-skipped batches (open ticket / stale generation / inside retention) MUST NOT latch `this.batching` or block auto-sweep!
+    const b1 = ws.startReclaimBatch({ ticketIds: [idOpen] })
+    expect(b1.status).toBe('completed')
+    expect(b1.skipped).toEqual([{ ticketId: idOpen, reason: 'ticket_open' }])
+    expect(ws.startReclaimBatch({ targets: [] }).status).toBe('completed')
+    expect((await ws.runAutoSweep()).mode).toBe('dry-run')
+
+    const b2 = ws.startReclaimBatch({ targets: [{ ticketId: idEnded, expectedGeneration: 999 }] })
+    expect(b2.status).toBe('completed')
+    expect(b2.skipped[0]?.reason).toContain('generation mismatch')
+    expect(ws.startReclaimBatch({ targets: [] }).status).toBe('completed')
+    expect((await ws.runAutoSweep()).mode).toBe('dry-run')
+
+    const b3 = ws.startReclaimBatch({ retentionDays: 7, targets: [{ ticketId: idRecent, expectedGeneration: 0 }] })
+    expect(b3.status).toBe('completed')
+    expect(b3.skipped).toEqual([{ ticketId: idRecent, reason: 'retention_window_not_elapsed' }])
+    expect(ws.startReclaimBatch({ targets: [] }).status).toBe('completed')
+    expect((await ws.runAutoSweep()).mode).toBe('dry-run')
+
+    // P1 #2: Pre-barrier exception (EACCES reading `.git` file) inside async `startReclaim` must revert persisted state cleanly and allow retry once fixed!
+    const gitFile = join(wtEnded, '.git')
+    chmodSync(gitFile, 0o000)
+    try {
+      const startRes = ws.startReclaim(idEnded, ws.item(idEnded)!.generation)
+      expect(startRes.state).toBe('reclaiming')
+      await vi.waitFor(() => {
+        expect(ws.item(idEnded)?.lastOperation?.status).toBe('failed')
+      })
+      const afterEacces = ws.item(idEnded)!
+      expect(afterEacces.state).toBe('present')
+      expect(afterEacces.operationId).toBeUndefined()
+      expect(afterEacces.operationPhase).toBeUndefined()
+      expect(afterEacces.lastError).toBeTruthy()
+      expect(f.store.workspaces.get(idEnded)?.paseoBarrierOpId).toBeUndefined()
+    } finally {
+      chmodSync(gitFile, 0o644)
+    }
+
+    // P2 #2: Generation bump at Step 2 and Step 3 (with same operationId) refuses approval, preserves directory,
+    // keeps the bumped generation & newer fields, AND cleanly exits `reclaiming` to `present` with NO manual store reset!
+    paseoRunning = false
+    await ws.refresh([idEnded])
+    const genBeforeStep2 = ws.item(idEnded)!.generation
+    injectStep2GenBump = true
+    const step2Outcome = await ws.reclaim(idEnded, genBeforeStep2)
+    expect(step2Outcome.state).toBe('present')
+    expect(step2Outcome.generation).toBe(genBeforeStep2 + 11)
+    expect(existsSync(wtEnded)).toBe(true)
+    const recAfterStep2 = f.store.workspaces.get(idEnded)!
+    expect(recAfterStep2.state).toBe('present')
+    expect(recAfterStep2.generation).toBe(genBeforeStep2 + 11)
+    expect(recAfterStep2.operationId).toBeUndefined()
+    expect(recAfterStep2.paseoBarrierOpId).toBeUndefined()
+
+    // Immediately retry without any manual store reset -> Step 3 bump also exits cleanly to `present`!
+    const genBeforeStep3 = ws.item(idEnded)!.generation
+    injectStep3GenBump = true
+    const step3Outcome = await ws.reclaim(idEnded, genBeforeStep3)
+    expect(step3Outcome.state).toBe('present')
+    expect(step3Outcome.generation).toBe(genBeforeStep3 + 11)
+    expect(existsSync(wtEnded)).toBe(true)
+    const recAfterStep3 = f.store.workspaces.get(idEnded)!
+    expect(recAfterStep3.state).toBe('present')
+    expect(recAfterStep3.generation).toBe(genBeforeStep3 + 11)
+    expect(recAfterStep3.operationId).toBeUndefined()
+    expect(recAfterStep3.paseoBarrierOpId).toBeUndefined()
+
+    // When `operationId` changes owner mid-reclaim, the exited operation MUST leave the new owner's record untouched!
+    let hijackOwner = true
+    const wsOwner = new Workspaces({
+      store: f.store,
+      machine: { stateDir: f.stateDir },
+      nowMs: () => nowMs,
+      quiesceTicket: async (ticketId, reason) => {
+        if (hijackOwner && reason === 'workspace reclaim recheck') {
+          hijackOwner = false
+          const rec = f.store.workspaces.get(ticketId)!
+          f.store.workspaces.save({ ...rec, generation: rec.generation + 5, operationId: 'op-new-owner', operationPhase: 'preparing' })
+        }
+      },
+      verifyDirectory: async () => {},
+      observePaseo: async () => ({ bound: false, checkedAt: new Date(nowMs).toISOString() }),
+      archivePaseo: async () => ({ archived: false }),
+      releasePaseoBarrier: async () => {},
+    })
+    const genBeforeHijack = ws.item(idEnded)!.generation
+    await wsOwner.reclaim(idEnded, genBeforeHijack)
+    const hijackedRec = f.store.workspaces.get(idEnded)!
+    expect(hijackedRec.operationId).toBe('op-new-owner')
+    expect(hijackedRec.state).toBe('reclaiming')
+    expect(hijackedRec.generation).toBe(genBeforeHijack + 6)
+    // Restore to present at current generation so subsequent legacy-all test can reclaim `idEnded`.
+    f.store.workspaces.save({ ...hijackedRec, state: 'present', operationId: undefined, operationPhase: undefined, paseoBarrierOpId: undefined })
+
+    // P2 #3 (round 1) + P2 #2 (round 2): Stale cached `paseo_agent_running` cleared before `{ retentionDays: 7 }`,
+    // AND an ENOTDIR bad directory (both recent & expired) NEVER breaks batch startup: healthy items complete & bad expired item is skipped!
+    const blockingFile = join(f.workRoot, 'not-a-dir-file')
+    writeFileSync(blockingFile, 'plain file blocking child paths\n')
+    const idBadOld = '5555eeee00005555'
+    const idBadRecent = '6666ffff00006666'
+    f.store.tickets.save(makeTicket(idBadOld, join(blockingFile, 'child-old'), { at: oldAt, by: 'executor', outcome: 'completed' }, oldAt))
+    f.store.tickets.save(makeTicket(idBadRecent, join(blockingFile, 'child-recent'), { at: recentAt, by: 'executor', outcome: 'completed' }, recentAt))
+
+    paseoRunning = true
+    await ws.refresh([idEnded])
+    expect(ws.item(idEnded)?.blockers).toContain('paseo_agent_running')
+    expect(ws.item(idEnded)?.actions.reclaim).toBe(false)
+    paseoRunning = false
+    addedDuringLegacyAll = true
+    const legacyBatch = await ws.reclaimBatch(undefined, [], { retentionDays: 7 })
+    expect(legacyBatch.reclaimed).toEqual([idEnded])
+    expect(legacyBatch.skipped).toEqual(expect.arrayContaining([
+      { ticketId: idBadOld, reason: 'directory_unreadable' },
+    ]))
+    expect(legacyBatch.skipped.some(s => s.ticketId === idBadRecent)).toBe(false)
+    expect(existsSync(wtEnded)).toBe(false)
+    expect(ws.item(idAddedAfterAll)?.state).toBe('present')
+
+    // P2 #3 (round 2): First-ever single-ticket probe failure on a ticket with NO prior workspace record
+    // must persist `probe_failed` + `lastError`, mark `refresh.status = 'failed'`, disable `actions.reclaim`,
+    // and prevent batch reclaim from treating that failed probe as eligible!
+    const idFirstFail = '7777aaaa00007777'
+    const wtFirstFail = join(f.workRoot, `wt-${idFirstFail}`)
+    git(f.base, ['worktree', 'add', '-b', `agent/demo-${idFirstFail.slice(0, 12)}`, wtFirstFail, 'origin/HEAD'])
+    f.store.tickets.save(makeTicket(idFirstFail, wtFirstFail, { at: oldAt, by: 'executor', outcome: 'completed' }, oldAt))
+    expect(f.store.workspaces.get(idFirstFail)).toBeUndefined()
+
+    const wsFailProbe = new Workspaces({
+      store: f.store,
+      machine: { stateDir: f.stateDir },
+      nowMs: () => nowMs,
+      quiesceTicket: async () => {},
+      verifyDirectory: async () => {},
+      observePaseo: async (_stateDir, ticketId) => {
+        if (ticketId === idFirstFail) throw new Error('paseo cli timeout')
+        return { bound: false, checkedAt: new Date(nowMs).toISOString() }
+      },
+      archivePaseo: async () => ({ archived: false }),
+      releasePaseoBarrier: async () => {},
+    })
+    const failRef = wsFailProbe.startRefresh(idFirstFail)
+    await vi.waitFor(() => {
+      expect(wsFailProbe.item(idFirstFail)?.refresh?.status).toBe('failed')
+    })
+    const failedItem = wsFailProbe.item(idFirstFail)!
+    expect(failedItem.refresh?.operationId).toBe(failRef.operationId)
+    expect(failedItem.refresh?.error).toContain('paseo cli timeout')
+    expect(failedItem.lastError).toContain('paseo cli timeout')
+    expect(failedItem.blockers).toContain('probe_failed')
+    expect(failedItem.actions.reclaim).toBe(false)
+
+    // Batch targeting this first-probe-failing ticket MUST skip it with `probe_failed` rather than reclaiming!
+    const batchFailProbe = await wsFailProbe.reclaimBatch([idFirstFail])
+    expect(batchFailProbe.reclaimed).toEqual([])
+    expect(batchFailProbe.skipped).toEqual([{ ticketId: idFirstFail, reason: 'probe_failed' }])
+    expect(existsSync(wtFirstFail)).toBe(true)
+
+    // P2 #5: Concurrent global refresh failure stays visible on `operations.globalRefresh`
+    // even if a per-ticket refresh runs and succeeds right after.
+    const idOk2 = '8888bbbb00008888'
+    const wtOk2 = join(f.workRoot, `wt-${idOk2}`)
+    git(f.base, ['worktree', 'add', '-b', `agent/demo-${idOk2.slice(0, 12)}`, wtOk2, 'origin/HEAD'])
+    f.store.tickets.save(makeTicket(idOk2, wtOk2, { at: oldAt, by: 'executor', outcome: 'completed' }, oldAt))
+    const globalRef = wsFailProbe.startRefresh()
+    await vi.waitFor(() => {
+      expect(wsFailProbe.list().operations?.globalRefresh?.status).toBe('failed')
+    })
+    expect(wsFailProbe.list().operations?.globalRefresh?.operationId).toBe(globalRef.operationId)
+    const ticketRef = wsFailProbe.startRefresh(idOk2)
+    await vi.waitFor(() => {
+      expect(wsFailProbe.item(idOk2)?.refresh?.status).toBe('completed')
+    })
+    expect(wsFailProbe.item(idOk2)?.refresh?.operationId).toBe(ticketRef.operationId)
+    const listAfterTicketRef = wsFailProbe.list()
+    expect(listAfterTicketRef.operations?.refresh?.operationId).toBe(ticketRef.operationId)
+    expect(listAfterTicketRef.operations?.refresh?.status).toBe('completed')
+    expect(listAfterTicketRef.operations?.globalRefresh?.operationId).toBe(globalRef.operationId)
+    expect(listAfterTicketRef.operations?.globalRefresh?.status).toBe('failed')
+  }, 20_000)
 })

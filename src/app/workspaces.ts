@@ -3,7 +3,7 @@
  * and Paseo write-barrier/archive coordination. Single writer of `Store.workspaces`.
  */
 import { randomUUID } from 'node:crypto'
-import { existsSync } from 'node:fs'
+import { existsSync, lstatSync } from 'node:fs'
 import { lstat, writeFile } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import { latestAssignment, liveTicket, type Ticket } from '../core/index.ts'
@@ -31,19 +31,24 @@ import {
 import { archivePaseoWorkspace, observePaseoBinding, releasePaseoWriteBarrier, resetPaseoBinding } from '../executor/paseo.ts'
 import { executionRoot } from './execution-environment.ts'
 import type { Store } from './store.ts'
+import { buildWorkspaceItemDisplay, WORKSPACE_AUTO_MODE_LABELS, WORKSPACE_CAPABILITIES } from './workspace-copy.ts'
 import type {
   AutoSweepResult,
   BatchReclaimResult,
+  BatchReclaimTarget,
   PaseoObservation,
   RecoveryPlan,
   ResetPaseoBindingResult,
   SnapshotHistoryEntry,
   UntrackedEntry,
+  WorkspaceBatchOperation,
   WorkspaceBrokenReason,
   WorkspaceItemView,
   WorkspaceProbe,
   WorkspaceRecord,
+  WorkspaceRefreshOperation,
   WorkspaceState,
+  WorkspaceTicketOperation,
   WorkspacesView,
 } from './workspace-model.ts'
 
@@ -157,10 +162,27 @@ function ticketLastActivityAt(ticket: Pick<Ticket, 'updatedAt' | 'ended'>): stri
   return ticket.ended?.at
 }
 
-function isRetentionElapsed(lastActivityAt: string | undefined, retentionDays: number, nowMs: number): boolean {
+function isAtOrBeforeCutoff(lastActivityAt: string | undefined, cutoffMs: number): boolean {
   if (!lastActivityAt) return false
   const atMs = Date.parse(lastActivityAt)
-  return Number.isFinite(atMs) && (nowMs - atMs) >= retentionDays * DAY_MS
+  return Number.isFinite(atMs) && atMs <= cutoffMs
+}
+
+function isRetentionElapsed(lastActivityAt: string | undefined, retentionDays: number, nowMs: number): boolean {
+  return isAtOrBeforeCutoff(lastActivityAt, nowMs - retentionDays * DAY_MS)
+}
+
+function cloneBatchOp(op: WorkspaceBatchOperation): WorkspaceBatchOperation {
+  return {
+    ...op,
+    reclaimed: [...op.reclaimed],
+    skipped: op.skipped.map(item => ({ ...item })),
+    failed: op.failed.map(item => ({ ...item })),
+  }
+}
+
+function cloneRefreshOp(op: WorkspaceRefreshOperation): WorkspaceRefreshOperation {
+  return { ...op }
 }
 
 function historyFromPlan(plan: RecoveryPlan, override?: Partial<SnapshotHistoryEntry>): SnapshotHistoryEntry | undefined {
@@ -208,12 +230,29 @@ async function pathExistsStrict(target: string): Promise<boolean> {
   }
 }
 
+function probePathPresenceSync(target: string): 'exists' | 'missing' | 'unreadable' {
+  try {
+    lstatSync(target)
+    return 'exists'
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 'missing'
+    return 'unreadable'
+  }
+}
+
 /** Single-writer lifecycle manager for Ticket worktrees, snapshots, and Paseo workspace archival. */
 export class Workspaces {
   private readonly ticketLocks = new Map<string, Promise<void>>()
   private readonly repoLocks = new Map<string, Promise<void>>()
   private readonly activeOps = new Set<Promise<unknown>>()
   private readonly dryRunProbes = new Map<string, WorkspaceProbe>()
+  private readonly ticketOps = new Map<string, WorkspaceTicketOperation>()
+  private readonly ticketRefreshInFlight = new Map<string, Promise<WorkspacesView>>()
+  private readonly ticketRefreshOps = new Map<string, WorkspaceRefreshOperation>()
+  private globalRefreshOp?: WorkspaceRefreshOperation
+  private latestRefreshOp?: WorkspaceRefreshOperation
+  private batchOp?: WorkspaceBatchOperation
+  private batchStopRequested = false
   private refreshing?: Promise<WorkspacesView>
   private batching?: Promise<BatchReclaimResult>
   private sweeping?: Promise<AutoSweepResult>
@@ -478,6 +517,20 @@ export class Workspaces {
         const exists = await pathExistsStrict(current.directory).catch(() => true)
 
         if (current.state === 'restoring') {
+          if (exists && current.restoredFingerprint && current.paseoBarrierOpId && current.recoveryPlan && !current.recoveryPlan.restoredAt) {
+            // Crash happened while retrying Paseo barrier release on an already-fingerprinted directory: keep retryable.
+            this.saveRecord({
+              ...current,
+              state: 'broken',
+              generation: current.generation + 1,
+              operationId: undefined,
+              operationPhase: undefined,
+              brokenReason: 'barrier_release_failed',
+              lastError: 'Host restarted while retrying Paseo barrier release; retry restore to verify and release',
+              updatedAt: now(),
+            })
+            return
+          }
           if (!exists && current.recoveryPlan && !current.recoveryPlan.restoredAt) {
             // Crash happened before worktree add created anything on disk: return cleanly to reclaimed for retry.
             this.saveRecord({
@@ -635,11 +688,10 @@ export class Workspaces {
   private async performRestoreLocked(ticket: Ticket, record: WorkspaceRecord): Promise<{ operationId: string; state: WorkspaceState; generation: number }> {
     const plan = record.recoveryPlan
     if (!plan || plan.restoredAt) throw new SnapshotIntegrityError('Missing active recovery plan')
-    const directory = ticket.execution?.directory ?? record.directory
     const opId = `restore-${randomUUID().slice(0, 12)}`
     const restoringGen = record.generation + 1
 
-    this.saveRecord({
+    const claimed: WorkspaceRecord = {
       ...record,
       state: 'restoring',
       generation: restoringGen,
@@ -648,7 +700,20 @@ export class Workspaces {
       brokenReason: undefined,
       lastError: undefined,
       updatedAt: now(),
-    })
+    }
+    this.saveRecord(claimed)
+    return this.performRestoreBodyLocked(ticket, claimed, opId)
+  }
+
+  /** Runs the disk restore and verified finalization for a record already claimed in `state: 'restoring'`. */
+  private async performRestoreBodyLocked(
+    ticket: Ticket,
+    record: WorkspaceRecord,
+    opId: string,
+  ): Promise<{ operationId: string; state: WorkspaceState; generation: number }> {
+    const plan = record.recoveryPlan
+    if (!plan || plan.restoredAt) throw new SnapshotIntegrityError('Missing active recovery plan')
+    const directory = ticket.execution?.directory ?? record.directory
 
     let barrierReleaseAttempted = false
     let expectedFingerprint: WorkspaceRecord['restoredFingerprint']
@@ -946,9 +1011,127 @@ export class Workspaces {
     return { branch, probe: fallback ? { ...fallback, exists: true, branch, paseo, probedAt: at } : undefined }
   }
 
+  private activeOrLatestRefreshOp(): WorkspaceRefreshOperation | undefined {
+    if (this.globalRefreshOp?.status === 'running') return this.globalRefreshOp
+    for (const op of this.ticketRefreshOps.values()) {
+      if (op.status === 'running') return op
+    }
+    return this.latestRefreshOp
+  }
+
+  private refreshOpForTicket(ticketId: string): WorkspaceRefreshOperation | undefined {
+    const scoped = this.ticketRefreshOps.get(ticketId)
+    const global = this.globalRefreshOp
+    if (scoped?.status === 'running') return scoped
+    if (global?.status === 'running') return global
+    if (scoped && global) return scoped.startedAt >= global.startedAt ? scoped : global
+    return scoped ?? global
+  }
+
+  private async probeTicketSafe(ticket: Ticket): Promise<string | undefined> {
+    try {
+      await this.probeTicket(ticket)
+      return undefined
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      const at = now()
+      this.host.store.atomic(() => {
+        const latest = this.host.store.workspaces.get(ticket.id)
+        if (latest?.state === 'reclaiming' || latest?.state === 'restoring') return
+        const directory = ticket.execution?.directory ?? latest?.directory ?? ''
+        const exists = directory ? probePathPresenceSync(directory) === 'exists' : false
+        this.saveRecord({
+          ...(latest ?? { ticketId: ticket.id, directory, generation: 0 }),
+          state: deriveObservedState(latest?.state, exists),
+          ...(!liveTicket(ticket) && !latest?.endedObservedAt ? { endedObservedAt: at } : {}),
+          lastProbe: {
+            ...(latest?.lastProbe ?? { probedAt: at, exists, directoryBytes: 0, ownershipOk: false, blockers: [] }),
+            probedAt: at,
+            exists,
+            ownershipOk: false,
+            blockers: [...new Set([...(latest?.lastProbe?.blockers ?? []), 'probe_failed'])],
+          },
+          lastError: latest?.lastError ?? `Probe failed: ${message}`,
+          updatedAt: at,
+        })
+      })
+      return message
+    }
+  }
+
+  /** Starts a non-blocking global or single-ticket refresh and immediately returns the active operation snapshot. */
+  startRefresh(ticketId?: string): WorkspaceRefreshOperation {
+    if (this.stopping) throw new WorkspaceConflictError('Workspace manager is stopping')
+    if (ticketId !== undefined) {
+      if (!this.host.store.tickets.get(ticketId)) throw new WorkspaceNotFoundError('Ticket not found')
+      const existingOp = this.ticketRefreshOps.get(ticketId)
+      if (this.ticketRefreshInFlight.has(ticketId) && existingOp?.status === 'running') {
+        return cloneRefreshOp(existingOp)
+      }
+      const op: WorkspaceRefreshOperation = {
+        operationId: `refresh-${randomUUID().slice(0, 12)}`,
+        status: 'running',
+        ticketId,
+        startedAt: now(),
+      }
+      this.ticketRefreshOps.set(ticketId, op)
+      this.latestRefreshOp = op
+      const work = this.runRefresh([ticketId], op)
+      this.ticketRefreshInFlight.set(ticketId, work)
+      const tracked = work.then(() => {}, () => {}).finally(() => {
+        if (this.ticketRefreshInFlight.get(ticketId) === work) this.ticketRefreshInFlight.delete(ticketId)
+        this.activeOps.delete(tracked)
+      })
+      this.activeOps.add(tracked)
+      return cloneRefreshOp(op)
+    }
+
+    if (this.refreshing && this.globalRefreshOp?.status === 'running') {
+      return cloneRefreshOp(this.globalRefreshOp)
+    }
+    const op: WorkspaceRefreshOperation = {
+      operationId: `refresh-${randomUUID().slice(0, 12)}`,
+      status: 'running',
+      startedAt: now(),
+    }
+    this.globalRefreshOp = op
+    this.latestRefreshOp = op
+    void this.runRefresh(undefined, op).catch(() => {})
+    return cloneRefreshOp(op)
+  }
+
   /** Probes one or all ticket directories with bounded concurrency (max 3) and caches observations in SQLite. */
   async refresh(ticketIds?: string[]): Promise<WorkspacesView> {
     if (!ticketIds && this.refreshing) return this.refreshing
+    if (ticketIds && ticketIds.length === 1) {
+      const existing = this.ticketRefreshInFlight.get(ticketIds[0]!)
+      if (existing) return existing
+    }
+    const op: WorkspaceRefreshOperation | undefined = !ticketIds
+      ? { operationId: `refresh-${randomUUID().slice(0, 12)}`, status: 'running', startedAt: now() }
+      : ticketIds.length === 1
+        ? { operationId: `refresh-${randomUUID().slice(0, 12)}`, status: 'running', ticketId: ticketIds[0]!, startedAt: now() }
+        : undefined
+    if (op) {
+      if (op.ticketId) this.ticketRefreshOps.set(op.ticketId, op)
+      else this.globalRefreshOp = op
+      this.latestRefreshOp = op
+    }
+    const work = this.runRefresh(ticketIds, op)
+    if (ticketIds && ticketIds.length === 1) {
+      const id = ticketIds[0]!
+      this.ticketRefreshInFlight.set(id, work)
+      const tracked = work.then(() => {}, () => {}).finally(() => {
+        if (this.ticketRefreshInFlight.get(id) === work) this.ticketRefreshInFlight.delete(id)
+        this.activeOps.delete(tracked)
+      })
+      this.activeOps.add(tracked)
+    }
+    return work
+  }
+
+  private runRefresh(ticketIds: string[] | undefined, op: WorkspaceRefreshOperation | undefined): Promise<WorkspacesView> {
+    let settled = false
     let work!: Promise<WorkspacesView>
     work = (async () => {
       try {
@@ -956,35 +1139,38 @@ export class Workspaces {
           ? ticketIds.flatMap(id => this.host.store.tickets.get(id) ?? [])
           : this.host.store.tickets.list()
         const queue = tickets.filter(t => !!t.execution?.directory)
+        const failures: string[] = []
         const worker = async () => {
           while (queue.length) {
             const ticket = queue.shift()!
-            await this.probeTicket(ticket).catch(error => {
-              const message = error instanceof Error ? error.message : String(error)
-              this.host.store.atomic(() => {
-                const latest = this.host.store.workspaces.get(ticket.id)
-                if (!latest || latest.state === 'reclaiming' || latest.state === 'restoring') return
-                this.saveRecord({
-                  ...latest,
-                  lastProbe: {
-                    ...(latest.lastProbe ?? { probedAt: now(), exists: false, directoryBytes: 0, ownershipOk: false, blockers: [] }),
-                    probedAt: now(),
-                    blockers: [...new Set([...(latest.lastProbe?.blockers ?? []), 'probe_failed'])],
-                  },
-                  lastError: latest.lastError ?? `Probe failed: ${message}`,
-                  updatedAt: now(),
-                })
-              })
-            })
+            const failed = await this.probeTicketSafe(ticket)
+            if (failed) failures.push(failed)
           }
         }
         await Promise.all(Array.from({ length: Math.min(3, queue.length || 1) }, worker))
+        if (op) {
+          if (failures.length > 0) {
+            op.status = 'failed'
+            op.error = failures.length === 1 ? failures[0]! : `${failures.length} workspace probes failed (first: ${failures[0]!})`
+          } else {
+            op.status = 'completed'
+          }
+          op.finishedAt = now()
+        }
         return this.list()
+      } catch (error) {
+        if (op) {
+          op.status = 'failed'
+          op.error = error instanceof Error ? error.message : String(error)
+          op.finishedAt = now()
+        }
+        throw error
       } finally {
+        settled = true
         if (!ticketIds && this.refreshing === work) this.refreshing = undefined
       }
     })()
-    if (!ticketIds) this.refreshing = work
+    if (!ticketIds && !settled) this.refreshing = work
     return work
   }
 
@@ -1043,7 +1229,16 @@ export class Workspaces {
       for (const old of item.redundantSnapshots) { totalSnapshots++; totalSnapshotBytes += old.bundleBytes }
       if (item.probedAt && (!lastProbedAt || item.probedAt > lastProbedAt)) lastProbedAt = item.probedAt
     }
+    const refreshOp = this.activeOrLatestRefreshOp()
+    const operations = this.batchOp || refreshOp || this.globalRefreshOp
+      ? {
+          ...(this.batchOp ? { batch: cloneBatchOp(this.batchOp) } : {}),
+          ...(refreshOp ? { refresh: cloneRefreshOp(refreshOp) } : {}),
+          ...(this.globalRefreshOp ? { globalRefresh: cloneRefreshOp(this.globalRefreshOp) } : {}),
+        }
+      : undefined
     return {
+      capabilities: WORKSPACE_CAPABILITIES,
       summary: {
         totalTickets: items.length,
         presentWorktrees,
@@ -1055,7 +1250,9 @@ export class Workspaces {
         autoReclaimCandidates,
         ...(this.lastAutoSweepAt ? { lastAutoSweepAt: this.lastAutoSweepAt } : {}),
         ...(lastProbedAt ? { lastProbedAt } : {}),
+        display: { autoReclaimMode: WORKSPACE_AUTO_MODE_LABELS[autoReclaimMode] },
       },
+      ...(operations ? { operations } : {}),
       items,
     }
   }
@@ -1065,7 +1262,10 @@ export class Workspaces {
     const ticket = this.host.store.tickets.get(ticketId)
     if (!ticket?.execution?.directory) return undefined
     const record = this.host.store.workspaces.get(ticketId)
-    return this.viewOf(ticket, record, this.host.store.settings().executor, this.effectiveProbe(ticketId, record))
+    return {
+      ...this.viewOf(ticket, record, this.host.store.settings().executor, this.effectiveProbe(ticketId, record)),
+      capabilities: WORKSPACE_CAPABILITIES,
+    }
   }
 
   private viewOf(
@@ -1119,6 +1319,9 @@ export class Workspaces {
       && Boolean(probe)
       && isRetentionElapsed(lastActivityAt, retentionDays, this.currentMs())
 
+    const uniqueBlockers = [...new Set(blockers)]
+    const lastOp = this.ticketOps.get(ticket.id)
+    const ticketRefresh = this.refreshOpForTicket(ticket.id)
     return {
       ticketId: ticket.id,
       ticketTitle: ticket.title,
@@ -1136,7 +1339,7 @@ export class Workspaces {
       directoryExists,
       directoryBytes: probe?.directoryBytes ?? 0,
       ownershipOk: probe?.ownershipOk ?? false,
-      blockers: [...new Set(blockers)],
+      blockers: uniqueBlockers,
       ...(probe?.branch !== undefined ? { branch: probe.branch } : {}),
       ...(probe?.detached !== undefined ? { detached: probe.detached } : {}),
       ...(probe?.aheadMain !== undefined ? { aheadMain: probe.aheadMain } : {}),
@@ -1155,6 +1358,9 @@ export class Workspaces {
       ...(record?.brokenReason ? { brokenReason: record.brokenReason } : {}),
       ...(record?.lastError ? { lastError: record.lastError } : {}),
       ...(autoReclaimCandidate ? { autoReclaimCandidate: true } : {}),
+      ...(lastOp ? { lastOperation: { ...lastOp } } : {}),
+      ...(ticketRefresh ? { refresh: cloneRefreshOp(ticketRefresh) } : {}),
+      display: buildWorkspaceItemDisplay(state, plan?.mode, probe?.paseo, uniqueBlockers),
       actions: {
         reclaim: canReclaim,
         restore: canRestore,
@@ -1170,6 +1376,135 @@ export class Workspaces {
     return isRetentionElapsed(ticketLastActivityAt(ticket), settings.executor.worktreeRetentionDays ?? 7, this.currentMs())
   }
 
+  private revertPreBarrier(
+    ticketId: string,
+    operationId: string,
+    previousState: WorkspaceState,
+    previousPaseoBarrierOpId: string | undefined,
+    error: string,
+  ): void {
+    this.host.store.atomic(() => {
+      const latest = this.host.store.workspaces.get(ticketId)
+      if (!latest || latest.operationId !== operationId) return
+      this.saveRecord({
+        ...latest,
+        state: previousState,
+        generation: latest.generation + 1,
+        operationId: undefined,
+        operationPhase: undefined,
+        paseoBarrierOpId: previousPaseoBarrierOpId,
+        brokenReason: undefined,
+        lastError: error,
+        updatedAt: now(),
+      })
+    })
+  }
+
+  /**
+   * Starts a non-blocking single-ticket reclaim: synchronously verifies fast preconditions and claims `state: 'reclaiming'`
+   * under the per-ticket lock, returning `<1s` while the snapshot/archive/delete lifecycle runs in the background.
+   */
+  startReclaim(ticketId: string, expectedGeneration: number): { operationId: string; state: WorkspaceState; generation: number } {
+    if (this.stopping) throw new WorkspaceConflictError('Workspace manager is stopping')
+    if (this.ticketLocks.has(ticketId)) {
+      throw new WorkspaceConflictError('Another workspace operation is already in progress for this ticket')
+    }
+    const ticket = this.host.store.tickets.get(ticketId)
+    if (!ticket) throw new WorkspaceNotFoundError('Ticket not found')
+    if (liveTicket(ticket)) throw new WorkspaceBadRequestError('Cannot reclaim workspace of an open ticket')
+    const directory = ticket.execution?.directory
+    if (!directory) throw new WorkspaceBadRequestError('Ticket has no execution directory')
+    const presence = probePathPresenceSync(directory)
+    if (presence === 'missing') throw new WorkspaceBadRequestError('Workspace directory does not exist on disk')
+    if (presence === 'unreadable') throw new WorkspaceBadRequestError('Workspace directory is unreadable')
+
+    const operationId = `reclaim-${randomUUID().slice(0, 12)}`
+    const startedAt = now()
+    let claimedGen = 0
+    let previousState: WorkspaceState = 'present'
+    let previousPaseoBarrierOpId: string | undefined
+    let preRecord: WorkspaceRecord | undefined
+    this.host.store.atomic(() => {
+      const existing = this.host.store.workspaces.get(ticketId)
+      const currentGen = existing?.generation ?? 0
+      if (currentGen !== expectedGeneration) {
+        throw new WorkspaceConflictError(`Workspace generation mismatch: expected ${expectedGeneration}, current is ${currentGen}`)
+      }
+      if (existing && existing.state !== 'present' && existing.state !== 'absent') {
+        throw new WorkspaceConflictError(`Workspace is in state '${existing.state}', not 'present'`)
+      }
+      preRecord = existing
+      previousState = existing?.state ?? 'present'
+      previousPaseoBarrierOpId = existing?.paseoBarrierOpId
+      claimedGen = currentGen + 1
+      this.saveRecord({
+        ...(existing ?? { ticketId, directory, generation: 0 }),
+        state: 'reclaiming',
+        generation: claimedGen,
+        operationId,
+        operationPhase: 'preparing',
+        paseoBarrierOpId: operationId,
+        brokenReason: undefined,
+        lastError: undefined,
+        endedObservedAt: existing?.endedObservedAt ?? startedAt,
+        updatedAt: startedAt,
+      })
+    })
+
+    const op: WorkspaceTicketOperation = { operationId, kind: 'reclaim', status: 'running', startedAt }
+    this.ticketOps.set(ticketId, op)
+
+    const work = this.withTicketLock(ticketId, async () => {
+      let enteredBody = false
+      try {
+        if (this.stopping) {
+          this.revertPreBarrier(ticketId, operationId, previousState, previousPaseoBarrierOpId, 'Workspace manager is stopping')
+          op.status = 'failed'
+          op.error = 'Workspace manager is stopping'
+          op.finishedAt = now()
+          return
+        }
+        const preOwnership = await verifyWorktreeOwnership(directory, this.workRoot())
+        if (!preOwnership.ok) {
+          const msg = `Worktree failed ownership verification: ${preOwnership.blockers.join(', ') || 'unknown'}`
+          this.revertPreBarrier(ticketId, operationId, previousState, previousPaseoBarrierOpId, msg)
+          op.status = 'failed'
+          op.error = msg
+          op.finishedAt = now()
+          return
+        }
+        const preIdentityBlocker = await verifyKnownWorktreeIdentity(preRecord, preOwnership)
+        if (preIdentityBlocker) {
+          const msg = "Worktree identity mismatch: directory at ticket path no longer matches this ticket's recorded worktree"
+          this.revertPreBarrier(ticketId, operationId, previousState, previousPaseoBarrierOpId, msg)
+          op.status = 'failed'
+          op.error = msg
+          op.finishedAt = now()
+          return
+        }
+        enteredBody = true
+        const outcome = await this.executeReclaimBodyLocked(ticketId, directory, operationId, claimedGen)
+        if (outcome.state === 'reclaimed') {
+          op.status = 'completed'
+        } else {
+          op.status = 'failed'
+          op.error = `Reclaim reverted to state '${outcome.state}'`
+        }
+        op.finishedAt = now()
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error)
+        if (!enteredBody) {
+          this.revertPreBarrier(ticketId, operationId, previousState, previousPaseoBarrierOpId, msg)
+        }
+        op.status = 'failed'
+        op.error = msg
+        op.finishedAt = now()
+      }
+    })
+    void work.catch(() => {})
+    return { operationId, state: 'reclaiming', generation: claimedGen }
+  }
+
   /**
    * Single-ticket manual or automatic reclaim executed directly inside the per-ticket lock until completion.
    * Quiesces DSH writers -> sets Paseo write barrier & archives -> snapshots frozen dual trees -> commits `delete_approved`
@@ -1178,7 +1513,7 @@ export class Workspaces {
   async reclaim(
     ticketId: string,
     expectedGeneration: number,
-    options?: { autoPolicy?: boolean },
+    options?: { autoPolicy?: boolean; retentionCutoffMs?: number },
   ): Promise<{ operationId: string; state: WorkspaceState; generation: number }> {
     return this.withTicketLock(ticketId, async () => {
       const ticket = this.host.store.tickets.get(ticketId)
@@ -1186,6 +1521,9 @@ export class Workspaces {
       if (liveTicket(ticket)) throw new WorkspaceBadRequestError('Cannot reclaim workspace of an open ticket')
       if (options?.autoPolicy && !this.autoPolicyAllowsWorktree(ticket)) {
         throw new WorkspaceConflictError('Auto-reclaim policy or retention window no longer allows reclaiming this ticket')
+      }
+      if (options?.retentionCutoffMs !== undefined && !isAtOrBeforeCutoff(ticketLastActivityAt(ticket), options.retentionCutoffMs)) {
+        throw new WorkspaceConflictError('retention_window_not_elapsed')
       }
       const directory = ticket.execution?.directory
       if (!directory) throw new WorkspaceBadRequestError('Ticket has no execution directory')
@@ -1195,10 +1533,11 @@ export class Workspaces {
       const preOwnership = await verifyWorktreeOwnership(directory, this.workRoot())
       const preIdentityBlocker = await verifyKnownWorktreeIdentity(preRecord, preOwnership)
       if (preIdentityBlocker) {
-        throw new WorkspaceConflictError('Worktree identity mismatch: directory at ticket path no longer matches this ticket\'s recorded worktree')
+        throw new WorkspaceConflictError("Worktree identity mismatch: directory at ticket path no longer matches this ticket's recorded worktree")
       }
 
       const operationId = `reclaim-${randomUUID().slice(0, 12)}`
+      const startedAt = now()
       let claimedGen = 0
       this.host.store.atomic(() => {
         const existing = this.host.store.workspaces.get(ticketId)
@@ -1210,7 +1549,6 @@ export class Workspaces {
           throw new WorkspaceConflictError(`Workspace is in state '${existing.state}', not 'present'`)
         }
         claimedGen = currentGen + 1
-        const at = now()
         this.saveRecord({
           ...(existing ?? { ticketId, directory, generation: 0 }),
           state: 'reclaiming',
@@ -1220,140 +1558,189 @@ export class Workspaces {
           paseoBarrierOpId: operationId,
           brokenReason: undefined,
           lastError: undefined,
-          endedObservedAt: existing?.endedObservedAt ?? at,
-          updatedAt: at,
+          endedObservedAt: existing?.endedObservedAt ?? startedAt,
+          updatedAt: startedAt,
         })
       })
 
-      let deleteApproved = false
-      let barrierAttempted = false
+      const op: WorkspaceTicketOperation = { operationId, kind: 'reclaim', status: 'running', startedAt }
+      this.ticketOps.set(ticketId, op)
       try {
-        // Step 1: Quiesce all DSH writers + set Paseo barrier & archive BEFORE snapshotting.
-        await this.host.quiesceTicket(ticketId, 'workspace reclaim')
-        barrierAttempted = true
-        try {
-          await this.archivePaseo(ticketId, operationId, options?.autoPolicy ? { refuseRunning: true } : undefined)
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error)
-          if (options?.autoPolicy && /Refusing auto-reclaim archive/i.test(message)) {
-            throw new WorkspaceConflictError(message)
-          }
-          throw error
-        }
-        await this.host.quiesceTicket(ticketId, 'workspace reclaim recheck')
-
-        // Step 2: Re-check Ticket still ended (and live auto-policy when automated), verify ownership + known worktree identity, and capture immutable frozen dual-tree snapshot.
-        const freshTicket = this.host.store.tickets.get(ticketId)
-        if (!freshTicket || liveTicket(freshTicket) || (options?.autoPolicy && !this.autoPolicyAllowsWorktree(freshTicket))) {
-          await this.releasePaseoBarrier(ticketId, operationId)
-          barrierAttempted = false
-          await this.revertPreApproval(ticketId, undefined)
-          const reverted = this.host.store.workspaces.get(ticketId)!
-          return { operationId, state: reverted.state, generation: reverted.generation }
-        }
-        const preCheck = await verifyWorktreeOwnership(directory, this.workRoot())
-        if (!preCheck.ok || !preCheck.commonGitDir) {
-          throw new WorkspaceBadRequestError(`Worktree failed ownership verification: ${preCheck.blockers.join(', ') || 'unknown'}`)
-        }
-        const step2IdentityBlocker = await verifyKnownWorktreeIdentity(this.host.store.workspaces.get(ticketId), preCheck)
-        if (step2IdentityBlocker) {
-          throw new WorkspaceConflictError('Worktree identity mismatch: directory at ticket path no longer matches this ticket\'s recorded worktree')
-        }
-        const { plan, inspected } = await this.withRepoLock(preCheck.commonGitDir, async () => {
-          const lockedOwnership = await verifyWorktreeOwnership(directory, this.workRoot())
-          if (!lockedOwnership.ok || lockedOwnership.commonGitDir !== preCheck.commonGitDir) {
-            throw new WorkspaceBadRequestError(`Worktree failed ownership verification under repo lock: ${lockedOwnership.blockers.join(', ') || 'repository_changed'}`)
-          }
-          const latestRec = this.host.store.workspaces.get(ticketId)
-          const lockedIdentityBlocker = await verifyKnownWorktreeIdentity(latestRec, lockedOwnership)
-          if (lockedIdentityBlocker) {
-            throw new WorkspaceConflictError('Worktree identity mismatch: directory at ticket path no longer matches this ticket\'s recorded worktree')
-          }
-          return createWorktreeSnapshot({
-            ticketId,
-            generation: claimedGen,
-            operationId,
-            directory,
-            workRoot: this.workRoot(),
-            snapshotsRoot: this.snapshotsRoot(),
-            endedOutcome: freshTicket.ended?.outcome,
-            endedAssignmentId: latestAssignment(freshTicket)?.id,
-            maxSnapshotBytes: this.maxSnapshotBytes(),
-            preservedUntrackedPaths: latestRec?.preservedUntrackedPaths,
-          })
-        })
-
-        // Step 3: Point-of-no-return transaction — re-read Ticket & verify quiescence before committing `delete_approved`.
-        await this.host.quiesceTicket(ticketId, 'workspace reclaim approval')
-        let approvedRecord: WorkspaceRecord | undefined
-        const approved = this.host.store.atomic(() => {
-          const latestTicket = this.host.store.tickets.get(ticketId)
-          const latestRecord = this.host.store.workspaces.get(ticketId)
-          if (!latestTicket || !latestRecord || latestRecord.operationId !== operationId || liveTicket(latestTicket)) {
-            return false
-          }
-          if (options?.autoPolicy && !this.autoPolicyAllowsWorktree(latestTicket)) {
-            return false
-          }
-          const snapshots = [...(latestRecord.snapshots ?? [])]
-          const prior = latestRecord.recoveryPlan ? historyFromPlan(latestRecord.recoveryPlan, { isUniqueCopy: false }) : undefined
-          if (prior && !snapshots.some(s => s.generation === prior.generation)) snapshots.push(prior)
-          const ownedBranch = plan.branch && isTicketOwnedBranch(plan.branch, directory, freshTicket.execution?.name)
-            ? plan.branch : latestRecord.ownedBranch
-          approvedRecord = {
-            ...latestRecord,
-            managedRepo: plan.managedRepo,
-            commonGitDir: plan.commonGitDir,
-            ...(ownedBranch ? { ownedBranch } : {}),
-            operationPhase: 'delete_approved',
-            recoveryPlan: plan,
-            snapshots,
-            lastProbe: { ...inspected.probe, paseo: latestRecord.lastProbe?.paseo },
-            updatedAt: now(),
-          }
-          this.saveRecord(approvedRecord)
-          return true
-        })
-
-        if (!approved || !approvedRecord) {
-          // Ticket woke before approval: NEVER auto-delete a published candidate bundle (source may have changed/vanished);
-          // only clean staging, release barrier, and verify live worktree ownership before reverting to `present`.
-          await cleanupStagingSnapshot(this.snapshotsRoot(), ticketId, operationId)
-          await this.releasePaseoBarrier(ticketId, operationId)
-          barrierAttempted = false
-          await this.revertPreApproval(ticketId, undefined)
-          const reverted = this.host.store.workspaces.get(ticketId)!
-          return { operationId, state: reverted.state, generation: reverted.generation }
-        }
-        deleteApproved = true
-
-        // Step 4: Shared atomic verify-and-remove (keeps Paseo write barrier held until restore verification completes!).
-        const finalRec = await this.executeApprovedDeletion(ticketId, approvedRecord, operationId)
-        return { operationId, state: finalRec.state, generation: finalRec.generation }
+        const outcome = await this.executeReclaimBodyLocked(ticketId, directory, operationId, claimedGen, options)
+        op.status = outcome.state === 'reclaimed' ? 'completed' : 'failed'
+        if (outcome.state !== 'reclaimed') op.error = `Reclaim reverted to state '${outcome.state}'`
+        op.finishedAt = now()
+        return outcome
       } catch (error) {
-        if (!deleteApproved) {
-          // Clean ONLY `.tmp-*` staging; NEVER delete an already-published `gen-<n>` snapshot on rollback!
-          await cleanupStagingSnapshot(this.snapshotsRoot(), ticketId, operationId)
-          let barrierNote = ''
-          if (barrierAttempted) {
-            barrierNote = await this.releasePaseoBarrier(ticketId, operationId).then(() => '', e => `; barrier release failed: ${e instanceof Error ? e.message : String(e)}`)
-          }
-          const msg = `${error instanceof Error ? error.message : String(error)}${barrierNote}`
-          const revertError = !barrierNote && options?.autoPolicy && error instanceof WorkspaceConflictError ? undefined : msg
-          await this.revertPreApproval(ticketId, revertError, Boolean(barrierNote))
-        }
+        op.status = 'failed'
+        op.error = error instanceof Error ? error.message : String(error)
+        op.finishedAt = now()
         throw error
       }
     })
   }
 
-  private async revertPreApproval(ticketId: string, error: string | undefined, forceBroken = false): Promise<void> {
+  /** Shared Step 1-4 reclaim execution inside an already-held per-ticket lock after `state: 'reclaiming'` is committed. */
+  private async executeReclaimBodyLocked(
+    ticketId: string,
+    directory: string,
+    operationId: string,
+    claimedGen: number,
+    options?: { autoPolicy?: boolean; retentionCutoffMs?: number },
+  ): Promise<{ operationId: string; state: WorkspaceState; generation: number }> {
+    let deleteApproved = false
+    let barrierAttempted = false
+    try {
+      // Step 1: Quiesce all DSH writers + set Paseo barrier & archive BEFORE snapshotting.
+      await this.host.quiesceTicket(ticketId, 'workspace reclaim')
+      barrierAttempted = true
+      try {
+        await this.archivePaseo(ticketId, operationId, options?.autoPolicy ? { refuseRunning: true } : undefined)
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        if (options?.autoPolicy && /Refusing auto-reclaim archive/i.test(message)) {
+          throw new WorkspaceConflictError(message)
+        }
+        throw error
+      }
+      await this.host.quiesceTicket(ticketId, 'workspace reclaim recheck')
+
+      // Step 2: Re-check Ticket still ended (and live auto-policy / retention cutoff / claimed generation), verify ownership + known worktree identity, and capture immutable frozen dual-tree snapshot.
+      const freshTicket = this.host.store.tickets.get(ticketId)
+      const step2Record = this.host.store.workspaces.get(ticketId)
+      if (
+        !freshTicket
+        || !step2Record
+        || step2Record.operationId !== operationId
+        || step2Record.generation !== claimedGen
+        || liveTicket(freshTicket)
+        || (options?.autoPolicy && !this.autoPolicyAllowsWorktree(freshTicket))
+        || (options?.retentionCutoffMs !== undefined && !isAtOrBeforeCutoff(ticketLastActivityAt(freshTicket), options.retentionCutoffMs))
+      ) {
+        await this.releasePaseoBarrier(ticketId, operationId)
+        barrierAttempted = false
+        await this.revertPreApproval(ticketId, undefined, false, { operationId })
+        const latest = this.host.store.workspaces.get(ticketId)
+        return { operationId, state: latest?.state ?? 'present', generation: latest?.generation ?? claimedGen }
+      }
+      const preCheck = await verifyWorktreeOwnership(directory, this.workRoot())
+      if (!preCheck.ok || !preCheck.commonGitDir) {
+        throw new WorkspaceBadRequestError(`Worktree failed ownership verification: ${preCheck.blockers.join(', ') || 'unknown'}`)
+      }
+      const step2IdentityBlocker = await verifyKnownWorktreeIdentity(this.host.store.workspaces.get(ticketId), preCheck)
+      if (step2IdentityBlocker) {
+        throw new WorkspaceConflictError("Worktree identity mismatch: directory at ticket path no longer matches this ticket's recorded worktree")
+      }
+      const { plan, inspected } = await this.withRepoLock(preCheck.commonGitDir, async () => {
+        const lockedOwnership = await verifyWorktreeOwnership(directory, this.workRoot())
+        if (!lockedOwnership.ok || lockedOwnership.commonGitDir !== preCheck.commonGitDir) {
+          throw new WorkspaceBadRequestError(`Worktree failed ownership verification under repo lock: ${lockedOwnership.blockers.join(', ') || 'repository_changed'}`)
+        }
+        const latestRec = this.host.store.workspaces.get(ticketId)
+        const lockedIdentityBlocker = await verifyKnownWorktreeIdentity(latestRec, lockedOwnership)
+        if (lockedIdentityBlocker) {
+          throw new WorkspaceConflictError("Worktree identity mismatch: directory at ticket path no longer matches this ticket's recorded worktree")
+        }
+        return createWorktreeSnapshot({
+          ticketId,
+          generation: claimedGen,
+          operationId,
+          directory,
+          workRoot: this.workRoot(),
+          snapshotsRoot: this.snapshotsRoot(),
+          endedOutcome: freshTicket.ended?.outcome,
+          endedAssignmentId: latestAssignment(freshTicket)?.id,
+          maxSnapshotBytes: this.maxSnapshotBytes(),
+          preservedUntrackedPaths: latestRec?.preservedUntrackedPaths,
+        })
+      })
+
+      // Step 3: Point-of-no-return transaction — re-read Ticket & verify quiescence before committing `delete_approved`.
+      await this.host.quiesceTicket(ticketId, 'workspace reclaim approval')
+      let approvedRecord: WorkspaceRecord | undefined
+      const approved = this.host.store.atomic(() => {
+        const latestTicket = this.host.store.tickets.get(ticketId)
+        const latestRecord = this.host.store.workspaces.get(ticketId)
+        if (
+          !latestTicket
+          || !latestRecord
+          || latestRecord.operationId !== operationId
+          || latestRecord.generation !== claimedGen
+          || liveTicket(latestTicket)
+        ) {
+          return false
+        }
+        if (options?.autoPolicy && !this.autoPolicyAllowsWorktree(latestTicket)) {
+          return false
+        }
+        if (options?.retentionCutoffMs !== undefined && !isAtOrBeforeCutoff(ticketLastActivityAt(latestTicket), options.retentionCutoffMs)) {
+          return false
+        }
+        const snapshots = [...(latestRecord.snapshots ?? [])]
+        const prior = latestRecord.recoveryPlan ? historyFromPlan(latestRecord.recoveryPlan, { isUniqueCopy: false }) : undefined
+        if (prior && !snapshots.some(s => s.generation === prior.generation)) snapshots.push(prior)
+        const ownedBranch = plan.branch && isTicketOwnedBranch(plan.branch, directory, freshTicket.execution?.name)
+          ? plan.branch : latestRecord.ownedBranch
+        approvedRecord = {
+          ...latestRecord,
+          managedRepo: plan.managedRepo,
+          commonGitDir: plan.commonGitDir,
+          ...(ownedBranch ? { ownedBranch } : {}),
+          operationPhase: 'delete_approved',
+          recoveryPlan: plan,
+          snapshots,
+          lastProbe: { ...inspected.probe, paseo: latestRecord.lastProbe?.paseo },
+          updatedAt: now(),
+        }
+        this.saveRecord(approvedRecord)
+        return true
+      })
+
+      if (!approved || !approvedRecord) {
+        // Ticket woke, updated, or generation changed before approval: NEVER auto-delete a published candidate bundle
+        // and NEVER overwrite a newer generation record; clean staging, release barrier, and revert only our own claim.
+        await cleanupStagingSnapshot(this.snapshotsRoot(), ticketId, operationId)
+        await this.releasePaseoBarrier(ticketId, operationId)
+        barrierAttempted = false
+        await this.revertPreApproval(ticketId, undefined, false, { operationId })
+        const latest = this.host.store.workspaces.get(ticketId)
+        return { operationId, state: latest?.state ?? 'present', generation: latest?.generation ?? claimedGen }
+      }
+      deleteApproved = true
+
+      // Step 4: Shared atomic verify-and-remove (keeps Paseo write barrier held until restore verification completes!).
+      const finalRec = await this.executeApprovedDeletion(ticketId, approvedRecord, operationId)
+      return { operationId, state: finalRec.state, generation: finalRec.generation }
+    } catch (error) {
+      if (!deleteApproved) {
+        // Clean ONLY `.tmp-*` staging; NEVER delete an already-published `gen-<n>` snapshot on rollback!
+        await cleanupStagingSnapshot(this.snapshotsRoot(), ticketId, operationId)
+        let barrierNote = ''
+        if (barrierAttempted) {
+          barrierNote = await this.releasePaseoBarrier(ticketId, operationId).then(() => '', e => `; barrier release failed: ${e instanceof Error ? e.message : String(e)}`)
+        }
+        const msg = `${error instanceof Error ? error.message : String(error)}${barrierNote}`
+        const revertError = !barrierNote && options?.autoPolicy && error instanceof WorkspaceConflictError ? undefined : msg
+        await this.revertPreApproval(ticketId, revertError, Boolean(barrierNote), { operationId })
+      }
+      throw error
+    }
+  }
+
+  private async revertPreApproval(
+    ticketId: string,
+    error: string | undefined,
+    forceBroken = false,
+    expected?: { operationId: string },
+  ): Promise<void> {
     const existing = this.host.store.workspaces.get(ticketId)
     if (!existing) return
+    if (expected && existing.operationId !== expected.operationId) return
     const ownership = await verifyWorktreeOwnership(existing.directory, this.workRoot()).catch(() => ({ ok: false, exists: false }))
     this.host.store.atomic(() => {
       const latest = this.host.store.workspaces.get(ticketId)
       if (!latest) return
+      if (expected && latest.operationId !== expected.operationId) return
       const validPresent = ownership.ok && !forceBroken
       this.saveRecord({
         ...latest,
@@ -1368,6 +1755,109 @@ export class Workspaces {
         updatedAt: now(),
       })
     })
+  }
+
+  /**
+   * Starts a non-blocking single-ticket restore: synchronously validates preconditions and claims `state: 'restoring'`
+   * under the per-ticket lock, returning `<1s` while rehydration and verification run in the background.
+   */
+  startRestore(ticketId: string, expectedGeneration: number): { operationId: string; state: WorkspaceState; generation: number } {
+    if (this.stopping) throw new WorkspaceConflictError('Workspace manager is stopping')
+    if (this.ticketLocks.has(ticketId)) {
+      throw new WorkspaceConflictError('Another workspace operation is already in progress for this ticket')
+    }
+    const ticket = this.host.store.tickets.get(ticketId)
+    if (!ticket) throw new WorkspaceNotFoundError('Ticket not found')
+    const existing = this.host.store.workspaces.get(ticketId)
+    if (!existing) throw new WorkspaceBadRequestError('Ticket has no workspace lifecycle record')
+    if (existing.generation !== expectedGeneration) {
+      throw new WorkspaceConflictError(`Workspace generation mismatch: expected ${expectedGeneration}, current is ${existing.generation}`)
+    }
+    if (!canRestoreRecord(existing)) {
+      throw new WorkspaceConflictError(`Workspace in state '${existing.state}' (${existing.brokenReason ?? 'no active plan'}) cannot be restored`)
+    }
+    const directory = ticket.execution?.directory ?? existing.directory
+    const isBarrierRetry = existing.state === 'broken'
+      && existing.brokenReason === 'barrier_release_failed'
+      && Boolean(existing.paseoBarrierOpId && existing.restoredFingerprint && existing.recoveryPlan)
+
+    if (!isBarrierRetry) {
+      const presence = probePathPresenceSync(directory)
+      if (presence === 'exists') {
+        throw new WorkspaceConflictError(`Target worktree directory already exists on disk: ${directory}`)
+      }
+      if (presence === 'unreadable') {
+        throw new WorkspaceBadRequestError(`Target worktree path is unreadable: ${directory}`)
+      }
+    }
+
+    const opId = `${isBarrierRetry ? 'release' : 'restore'}-${randomUUID().slice(0, 12)}`
+    const startedAt = now()
+    let claimedRecord!: WorkspaceRecord
+    this.host.store.atomic(() => {
+      const latest = this.host.store.workspaces.get(ticketId)
+      if (!latest || latest.generation !== expectedGeneration || !canRestoreRecord(latest)) {
+        throw new WorkspaceConflictError(`Workspace generation mismatch: expected ${expectedGeneration}, current is ${latest?.generation ?? 0}`)
+      }
+      claimedRecord = {
+        ...latest,
+        state: 'restoring',
+        generation: latest.generation + 1,
+        operationId: opId,
+        operationPhase: 'restoring',
+        brokenReason: undefined,
+        lastError: undefined,
+        updatedAt: startedAt,
+      }
+      this.saveRecord(claimedRecord)
+    })
+
+    const op: WorkspaceTicketOperation = { operationId: opId, kind: 'restore', status: 'running', startedAt }
+    this.ticketOps.set(ticketId, op)
+
+    const work = this.withTicketLock(ticketId, async () => {
+      try {
+        if (isBarrierRetry) {
+          try {
+            await this.verifyAndFinalizeRestoreLocked({
+              ticket,
+              record: claimedRecord,
+              plan: claimedRecord.recoveryPlan!,
+              directory,
+              expectedFp: claimedRecord.restoredFingerprint!,
+              opId,
+              isRetry: true,
+            })
+          } catch (error) {
+            const msg = error instanceof Error ? error.message : String(error)
+            this.host.store.atomic(() => {
+              const latest = this.host.store.workspaces.get(ticketId) ?? claimedRecord
+              this.saveRecord({
+                ...latest,
+                state: 'broken',
+                generation: latest.generation + 1,
+                operationId: undefined,
+                operationPhase: undefined,
+                brokenReason: 'barrier_release_failed',
+                lastError: msg,
+                updatedAt: now(),
+              })
+            })
+            throw error
+          }
+        } else {
+          await this.performRestoreBodyLocked(ticket, claimedRecord, opId)
+        }
+        op.status = 'completed'
+        op.finishedAt = now()
+      } catch (error) {
+        op.status = 'failed'
+        op.error = error instanceof Error ? error.message : String(error)
+        op.finishedAt = now()
+      }
+    })
+    void work.catch(() => {})
+    return { operationId: opId, state: 'restoring', generation: claimedRecord.generation }
   }
 
   /** Manually rehydrates a `reclaimed` or restore-retryable `broken` ticket workspace directly inside the per-ticket lock. */
@@ -1388,20 +1878,48 @@ export class Workspaces {
       // Reuse the exact same verified finalization sequence as normal restore (verifies fingerprint, marker, and manifest
       // BOTH before and after `verifyDirectory` + `probeRestored`, BEFORE releasing barrier and committing `present`).
       if (existing.state === 'broken' && existing.brokenReason === 'barrier_release_failed' && existing.paseoBarrierOpId && existing.restoredFingerprint && existing.recoveryPlan) {
-        return this.verifyAndFinalizeRestoreLocked({
-          ticket,
-          record: existing,
-          plan: existing.recoveryPlan,
-          directory,
-          expectedFp: existing.restoredFingerprint,
-          opId: `release-${randomUUID().slice(0, 12)}`,
-          isRetry: true,
-        })
+        const opId = `release-${randomUUID().slice(0, 12)}`
+        const op: WorkspaceTicketOperation = { operationId: opId, kind: 'restore', status: 'running', startedAt: now() }
+        this.ticketOps.set(ticketId, op)
+        try {
+          const res = await this.verifyAndFinalizeRestoreLocked({
+            ticket,
+            record: existing,
+            plan: existing.recoveryPlan,
+            directory,
+            expectedFp: existing.restoredFingerprint,
+            opId,
+            isRetry: true,
+          })
+          op.status = 'completed'
+          op.finishedAt = now()
+          return res
+        } catch (error) {
+          op.status = 'failed'
+          op.error = error instanceof Error ? error.message : String(error)
+          op.finishedAt = now()
+          throw error
+        }
       }
       if (await pathExistsStrict(directory)) {
         throw new WorkspaceConflictError(`Target worktree directory already exists on disk: ${directory}`)
       }
-      return this.performRestoreLocked(ticket, existing)
+      const startedAt = now()
+      try {
+        const res = await this.performRestoreLocked(ticket, existing)
+        this.ticketOps.set(ticketId, { operationId: res.operationId, kind: 'restore', status: 'completed', startedAt, finishedAt: now() })
+        return res
+      } catch (error) {
+        this.ticketOps.set(ticketId, {
+          operationId: this.host.store.workspaces.get(ticketId)?.operationId ?? `restore-${randomUUID().slice(0, 12)}`,
+          kind: 'restore',
+          status: 'failed',
+          startedAt,
+          finishedAt: now(),
+          error: error instanceof Error ? error.message : String(error),
+        })
+        throw error
+      }
     })
   }
 
@@ -1453,66 +1971,296 @@ export class Workspaces {
   }
 
   /**
-   * Serialized panel batch reclaim: refreshes live state for explicit target tickets (or all ended tickets when `ticketIds` is `undefined`),
-   * skips blocked/changed tickets cleanly, and runs single-ticket `reclaim()` serially.
-   * An explicit empty array (`[]`) performs zero work instead of falling back to all tickets.
+   * Starts a non-blocking server-managed batch reclaim:
+   * - Captures server clock and computes cutoff from `retentionDays` (`null` = all eligible).
+   * - Freezes target `(ticketId, expectedGeneration)` queue synchronously (never expands after start).
+   * - Re-verifies both generation CAS and server-side retention cutoff inside each ticket's per-ticket lock.
+   * - Rejects concurrent batches or auto-sweeps with HTTP 409 (`WorkspaceConflictError`).
+   */
+  startReclaimBatch(options: {
+    retentionDays?: number | null
+    targets?: BatchReclaimTarget[]
+    ticketIds?: string[]
+    preSkipped?: { ticketId: string; reason: string }[]
+  } = {}): WorkspaceBatchOperation {
+    return this.startReclaimBatchInternal(options).operation
+  }
+
+  private startReclaimBatchInternal(options: {
+    retentionDays?: number | null
+    targets?: BatchReclaimTarget[]
+    ticketIds?: string[]
+    preSkipped?: { ticketId: string; reason: string }[]
+  } = {}): { operation: WorkspaceBatchOperation; promise: Promise<BatchReclaimResult> } {
+    if (this.stopping) throw new WorkspaceConflictError('Workspace manager is stopping')
+    if (this.batching || this.sweeping) throw new WorkspaceConflictError('A batch reclaim or auto-sweep is already in progress')
+
+    const retentionDays = options.retentionDays ?? null
+    const startedAtMs = this.currentMs()
+    const startedAt = new Date(startedAtMs).toISOString()
+    const cutoffMs = typeof retentionDays === 'number' ? startedAtMs - retentionDays * DAY_MS : undefined
+    const initialSkipped: { ticketId: string; reason: string }[] = (options.preSkipped ?? []).map(s => ({ ...s }))
+
+    interface FrozenTarget {
+      ticketId: string
+      ticketTitle: string
+      expectedGeneration: number
+      sortAtMs: number
+    }
+    const queue: FrozenTarget[] = []
+
+    if (options.targets !== undefined) {
+      const seen = new Set<string>()
+      for (const entry of options.targets) {
+        if (seen.has(entry.ticketId)) {
+          throw new WorkspaceBadRequestError(`Duplicate ticketId in batch reclaim targets: ${entry.ticketId}`)
+        }
+        seen.add(entry.ticketId)
+        const ticket = this.host.store.tickets.get(entry.ticketId)
+        if (!ticket) {
+          initialSkipped.push({ ticketId: entry.ticketId, reason: 'ticket_not_found' })
+          continue
+        }
+        const sortAtMs = Date.parse(ticketLastActivityAt(ticket) ?? ticket.createdAt) || 0
+        queue.push({
+          ticketId: ticket.id,
+          ticketTitle: ticket.title,
+          expectedGeneration: entry.expectedGeneration,
+          sortAtMs,
+        })
+      }
+    } else if (options.ticketIds !== undefined) {
+      const seen = new Set<string>()
+      for (const rawId of options.ticketIds) {
+        if (seen.has(rawId)) continue
+        seen.add(rawId)
+        const ticket = this.host.store.tickets.get(rawId)
+        if (!ticket) {
+          initialSkipped.push({ ticketId: rawId, reason: 'ticket_not_found' })
+          continue
+        }
+        const currentGen = this.host.store.workspaces.get(ticket.id)?.generation ?? 0
+        const sortAtMs = Date.parse(ticketLastActivityAt(ticket) ?? ticket.createdAt) || 0
+        queue.push({
+          ticketId: ticket.id,
+          ticketTitle: ticket.title,
+          expectedGeneration: currentGen,
+          sortAtMs,
+        })
+      }
+    } else {
+      // Freeze all ended non-terminal tickets matching the server retention cutoff whose path is not cleanly absent,
+      // WITHOUT trusting stale cached probe blockers or letting one unreadable path (e.g. ENOTDIR) fail batch startup.
+      const snapshot = this.list().items
+      for (const item of snapshot) {
+        if (item.ticketOpen) continue
+        if (item.state === 'reclaimed' || item.state === 'broken' || item.state === 'reclaiming' || item.state === 'restoring') continue
+        if (cutoffMs !== undefined && !isAtOrBeforeCutoff(item.updatedAt ?? item.endedAt, cutoffMs)) continue
+        const presence = probePathPresenceSync(item.directory)
+        if (presence === 'missing') continue
+        const sortAtMs = Date.parse(item.updatedAt ?? item.endedAt ?? item.createdAt) || 0
+        queue.push({
+          ticketId: item.ticketId,
+          ticketTitle: item.ticketTitle,
+          expectedGeneration: item.generation,
+          sortAtMs,
+        })
+      }
+    }
+
+    queue.sort((a, b) => a.sortAtMs - b.sortAtMs)
+
+    const operationId = `batch-${randomUUID().slice(0, 12)}`
+    const total = queue.length + initialSkipped.length
+    this.batchStopRequested = false
+
+    if (queue.length === 0) {
+      this.batchOp = {
+        operationId,
+        status: 'completed',
+        retentionDays,
+        done: initialSkipped.length,
+        total,
+        reclaimed: [],
+        skipped: initialSkipped,
+        failed: [],
+        freedBytes: 0,
+        startedAt,
+        finishedAt: startedAt,
+      }
+      return {
+        operation: cloneBatchOp(this.batchOp),
+        promise: Promise.resolve({
+          attempted: 0,
+          reclaimed: [],
+          skipped: initialSkipped.map(s => ({ ...s })),
+          failed: [],
+          freedBytes: 0,
+        }),
+      }
+    }
+
+    const op: WorkspaceBatchOperation = {
+      operationId,
+      status: 'running',
+      retentionDays,
+      done: initialSkipped.length,
+      total,
+      currentTicketId: queue[0]!.ticketId,
+      currentTitle: queue[0]!.ticketTitle,
+      reclaimed: [],
+      skipped: initialSkipped,
+      failed: [],
+      freedBytes: 0,
+      startedAt,
+    }
+    this.batchOp = op
+
+    let settled = false
+    let work!: Promise<BatchReclaimResult>
+    work = (async (): Promise<BatchReclaimResult> => {
+      let stopped = false
+      let attempted = 0
+      try {
+        for (const target of queue) {
+          if (this.batchStopRequested || this.stopping) {
+            stopped = true
+            break
+          }
+          op.currentTicketId = target.ticketId
+          op.currentTitle = target.ticketTitle
+
+          // Fast pre-check before spawning read-only Git/Paseo probe subprocesses.
+          const preTicket = this.host.store.tickets.get(target.ticketId)
+          if (!preTicket) {
+            op.skipped.push({ ticketId: target.ticketId, reason: 'ticket_not_found' })
+            op.done += 1
+            continue
+          }
+          if (liveTicket(preTicket)) {
+            op.skipped.push({ ticketId: target.ticketId, reason: 'ticket_open' })
+            op.done += 1
+            continue
+          }
+          if (cutoffMs !== undefined && !isAtOrBeforeCutoff(ticketLastActivityAt(preTicket), cutoffMs)) {
+            op.skipped.push({ ticketId: target.ticketId, reason: 'retention_window_not_elapsed' })
+            op.done += 1
+            continue
+          }
+          const preGen = this.host.store.workspaces.get(target.ticketId)?.generation ?? 0
+          if (preGen !== target.expectedGeneration) {
+            op.skipped.push({
+              ticketId: target.ticketId,
+              reason: `Workspace generation mismatch: expected ${target.expectedGeneration}, current is ${preGen}`,
+            })
+            op.done += 1
+            continue
+          }
+
+          await this.probeTicketSafe(preTicket)
+
+          // Re-check stop request after read-only probe so stopping before entering reclaim is still atomic and immediate.
+          if (this.batchStopRequested || this.stopping) {
+            stopped = true
+            break
+          }
+
+          const freshItem = this.item(target.ticketId)
+          if (!freshItem) {
+            op.skipped.push({ ticketId: target.ticketId, reason: 'ticket_not_found' })
+            op.done += 1
+            continue
+          }
+          if (!freshItem.actions.reclaim) {
+            op.skipped.push({ ticketId: target.ticketId, reason: freshItem.blockers[0] ?? `state:${freshItem.state}` })
+            op.done += 1
+            continue
+          }
+
+          attempted += 1
+          try {
+            const outcome = await this.reclaim(target.ticketId, target.expectedGeneration, { retentionCutoffMs: cutoffMs })
+            if (outcome.state === 'reclaimed') {
+              op.reclaimed.push(target.ticketId)
+              const afterRec = this.host.store.workspaces.get(target.ticketId)
+              const bundleBytes = afterRec?.recoveryPlan?.bundleBytes ?? 0
+              op.freedBytes += Math.max(0, freshItem.directoryBytes - bundleBytes)
+            } else {
+              const latestTicket = this.host.store.tickets.get(target.ticketId)
+              const reason = cutoffMs !== undefined && latestTicket && !isAtOrBeforeCutoff(ticketLastActivityAt(latestTicket), cutoffMs)
+                ? 'retention_window_not_elapsed'
+                : `state:${outcome.state}`
+              op.skipped.push({ ticketId: target.ticketId, reason })
+            }
+          } catch (error) {
+            if (error instanceof WorkspaceConflictError || error instanceof WorkspaceBadRequestError) {
+              op.skipped.push({ ticketId: target.ticketId, reason: error.message })
+            } else {
+              op.failed.push({ ticketId: target.ticketId, error: error instanceof Error ? error.message : String(error) })
+            }
+          }
+          op.done += 1
+        }
+
+        delete op.currentTicketId
+        delete op.currentTitle
+        op.status = stopped ? 'stopped' : 'completed'
+        op.finishedAt = now()
+        return {
+          attempted,
+          reclaimed: [...op.reclaimed],
+          skipped: op.skipped.map(s => ({ ...s })),
+          failed: op.failed.map(f => ({ ...f })),
+          freedBytes: op.freedBytes,
+        }
+      } catch (error) {
+        delete op.currentTicketId
+        delete op.currentTitle
+        op.status = 'failed'
+        op.error = error instanceof Error ? error.message : String(error)
+        op.finishedAt = now()
+        throw error
+      } finally {
+        settled = true
+        this.batchStopRequested = false
+        if (this.batching === work) this.batching = undefined
+      }
+    })()
+    if (!settled) this.batching = work
+    void work.catch(() => {})
+    return { operation: cloneBatchOp(op), promise: work }
+  }
+
+  /**
+   * Requests stopping the active batch reclaim after the current in-flight ticket finishes atomically.
+   * Never aborts an active per-ticket reclaim mid-flight.
+   */
+  stopReclaimBatch(operationId?: string): { stopping: boolean; batch?: WorkspaceBatchOperation } {
+    if (!this.batchOp || !this.batching || (this.batchOp.status !== 'running' && this.batchOp.status !== 'stopping')) {
+      return { stopping: false, ...(this.batchOp ? { batch: cloneBatchOp(this.batchOp) } : {}) }
+    }
+    if (operationId !== undefined && this.batchOp.operationId !== operationId) {
+      return { stopping: false, batch: cloneBatchOp(this.batchOp) }
+    }
+    this.batchStopRequested = true
+    this.batchOp.status = 'stopping'
+    return { stopping: true, batch: cloneBatchOp(this.batchOp) }
+  }
+
+  /**
+   * Synchronous wrapper over `startReclaimBatch`: starts the batch and awaits completion, returning `BatchReclaimResult`.
    */
   async reclaimBatch(
     ticketIds?: string[],
     preSkipped: { ticketId: string; reason: string }[] = [],
+    options?: { retentionDays?: number | null; targets?: BatchReclaimTarget[] },
   ): Promise<BatchReclaimResult> {
-    if (this.stopping) throw new WorkspaceConflictError('Workspace manager is stopping')
-    if (this.batching || this.sweeping) throw new WorkspaceConflictError('A batch reclaim or auto-sweep is already in progress')
-    if (ticketIds !== undefined && ticketIds.length === 0) {
-      return { attempted: 0, reclaimed: [], skipped: [...preSkipped], failed: [], freedBytes: 0 }
-    }
-    let work!: Promise<BatchReclaimResult>
-    work = (async (): Promise<BatchReclaimResult> => {
-      try {
-        const refreshed = await this.refresh(ticketIds)
-        const targetSet = ticketIds !== undefined ? new Set(ticketIds) : undefined
-        const candidates = refreshed.items
-          .filter(item => !targetSet || targetSet.has(item.ticketId))
-          .sort((a, b) => (Date.parse(a.updatedAt ?? a.endedAt ?? '') || 0) - (Date.parse(b.updatedAt ?? b.endedAt ?? '') || 0))
-
-        const result: BatchReclaimResult = { attempted: 0, reclaimed: [], skipped: [...preSkipped], failed: [], freedBytes: 0 }
-        for (const item of candidates) {
-          if (this.stopping) {
-            result.skipped.push({ ticketId: item.ticketId, reason: 'stopping' })
-            continue
-          }
-          if (!item.actions.reclaim) {
-            if (targetSet) {
-              result.skipped.push({ ticketId: item.ticketId, reason: item.blockers[0] ?? `state:${item.state}` })
-            }
-            continue
-          }
-          result.attempted++
-          try {
-            const outcome = await this.reclaim(item.ticketId, item.generation)
-            if (outcome.state === 'reclaimed') {
-              result.reclaimed.push(item.ticketId)
-              const afterRec = this.host.store.workspaces.get(item.ticketId)
-              const bundleBytes = afterRec?.recoveryPlan?.bundleBytes ?? 0
-              result.freedBytes += Math.max(0, item.directoryBytes - bundleBytes)
-            } else {
-              result.skipped.push({ ticketId: item.ticketId, reason: `state:${outcome.state}` })
-            }
-          } catch (error) {
-            if (error instanceof WorkspaceConflictError || error instanceof WorkspaceBadRequestError) {
-              result.skipped.push({ ticketId: item.ticketId, reason: error.message })
-            } else {
-              result.failed.push({ ticketId: item.ticketId, error: error instanceof Error ? error.message : String(error) })
-            }
-          }
-        }
-        return result
-      } finally {
-        if (this.batching === work) this.batching = undefined
-      }
-    })()
-    this.batching = work
-    return work
+    return this.startReclaimBatchInternal({
+      retentionDays: options?.retentionDays,
+      targets: options?.targets,
+      ticketIds,
+      preSkipped,
+    }).promise
   }
 
   /** Read-only dry-run probe that caches observations in memory for panel views without writing any SQLite rows. */
@@ -1569,6 +2317,7 @@ export class Workspaces {
     if (mode === 'off' || settings.paused) {
       return { mode: 'off', candidates: [], reclaimed: [], skipped: [], failed: [] }
     }
+    let settled = false
     let work!: Promise<AutoSweepResult>
     work = (async (): Promise<AutoSweepResult> => {
       try {
@@ -1626,10 +2375,11 @@ export class Workspaces {
         this.lastAutoSweepAt = new Date(this.currentMs()).toISOString()
         return result
       } finally {
+        settled = true
         if (this.sweeping === work) this.sweeping = undefined
       }
     })()
-    this.sweeping = work
+    if (!settled) this.sweeping = work
     return work
   }
 

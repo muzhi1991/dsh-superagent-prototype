@@ -1,10 +1,12 @@
 /** Settings view combining versioned configuration blocks, per-source forms and policy metadata, and execution environment details. */
 import { SETUP_FIELDS } from '../../deployment.ts'
 import { KV } from '../../kv.ts'
-import { policyVersion } from '../../policy.ts'
+import { policyVersion, type Settings } from '../../policy.ts'
+import type { FieldSpec } from '../../sources/kind.ts'
 import type { SourceRegistry } from '../../sources/registry.ts'
 import { declaredVariables, executionRoot } from '../execution-environment.ts'
 import type { Store } from '../store.ts'
+import { EXECUTOR_EXTRA_FIELDS } from '../workspace-copy.ts'
 import { problemOf, sourceHealth, type HealthMap, type SetupState } from './sources.ts'
 
 function policyOf(sources: SourceRegistry, id: string, health: HealthMap) {
@@ -16,6 +18,12 @@ function policyOf(sources: SourceRegistry, id: string, health: HealthMap) {
   return { policy: { fields: policy.fields, explicit: policy.explicit, ...policy.rows ? { rows: policy.rows(config) } : {}, ...sync
     ? { sync } : {} } }
 }
+export interface ExecutorSettingsBlockView {
+  value: Settings['executor']
+  revision: number
+  fields?: FieldSpec[]
+}
+
 /**
  * Builds the settings view by block (`{ value, revision }`), per-Source configuration and restart-sensitive fields,
  * and execution environment details (`stateDir` provides the default ticket working directory root).
@@ -23,10 +31,14 @@ function policyOf(sources: SourceRegistry, id: string, health: HealthMap) {
 export function settingsView(store: Store, sources: SourceRegistry, health: HealthMap, setup: SetupState, stateDir: string) {
   const settings = store.settings()
   const block = <V>(name: 'policy' | 'eval' | 'executor', value: V) => ({ value, revision: store.blockRevision(name) })
+  const executor: ExecutorSettingsBlockView = { ...block('executor', settings.executor), fields: EXECUTOR_EXTRA_FIELDS }
   return {
     policyVersion: policyVersion(settings),
-    blocks: { policy: block('policy', settings.policy), eval: block('eval', settings.eval), executor: block('executor',
-      settings.executor) },
+    blocks: {
+      policy: block('policy', settings.policy),
+      eval: block('eval', settings.eval),
+      executor,
+    },
     sources: sources.instances(settings).map(instance => {
       const kind = sources.kind(instance.kind)
       const problem = problemOf(instance.id, setup)

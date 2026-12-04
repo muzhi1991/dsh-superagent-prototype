@@ -1,4 +1,5 @@
 /** Shared workspace lifecycle, snapshot, probe, and API view types (no Node I/O; safe for both host and web panel). */
+import type { Localized } from '../sources/kind.ts'
 
 export type WorkspaceState = 'absent' | 'present' | 'reclaiming' | 'reclaimed' | 'restoring' | 'broken'
 
@@ -159,6 +160,71 @@ export interface WorkspaceRecord {
   updatedAt: string
 }
 
+export interface WorkspaceCapabilities {
+  batchReclaim: true
+  asyncOperations: true
+  displayText: true
+}
+
+export interface WorkspaceBatchOperation {
+  operationId: string
+  status: 'running' | 'stopping' | 'completed' | 'stopped' | 'failed'
+  retentionDays: number | null
+  done: number
+  total: number
+  currentTicketId?: string
+  currentTitle?: string
+  reclaimed: string[]
+  skipped: { ticketId: string; reason: string }[]
+  failed: { ticketId: string; error: string }[]
+  freedBytes: number
+  startedAt: string
+  finishedAt?: string
+  error?: string
+}
+
+export interface WorkspaceRefreshOperation {
+  operationId: string
+  status: 'running' | 'completed' | 'failed'
+  ticketId?: string
+  startedAt: string
+  finishedAt?: string
+  error?: string
+}
+
+export interface WorkspaceTicketOperation {
+  operationId: string
+  kind: 'reclaim' | 'restore'
+  status: 'running' | 'completed' | 'failed'
+  startedAt: string
+  finishedAt?: string
+  error?: string
+}
+
+export interface WorkspaceItemDisplay {
+  state: Localized
+  recoveryMode?: Localized
+  paseo?: Localized
+  /** Localized messages matching `item.blockers` in the exact same order. */
+  blockers: Localized[]
+}
+
+export interface WorkspacesSummaryDisplay {
+  autoReclaimMode?: Localized
+}
+
+export interface BatchReclaimTarget {
+  ticketId: string
+  expectedGeneration: number
+}
+
+export interface BatchReclaimRequest {
+  retentionDays?: number | null
+  targets?: BatchReclaimTarget[]
+  ticketIds?: string[]
+  all?: boolean
+}
+
 export interface WorkspaceItemView {
   ticketId: string
   ticketTitle: string
@@ -196,6 +262,14 @@ export interface WorkspaceItemView {
   brokenReason?: WorkspaceBrokenReason
   lastError?: string
   autoReclaimCandidate?: boolean
+  /** Populated on single-ticket detail (`GET tickets/:id`) so clients can detect server capabilities without loading the list. */
+  capabilities?: WorkspaceCapabilities
+  /** Active or most recent single-ticket reclaim/restore operation tracked in host memory. */
+  lastOperation?: WorkspaceTicketOperation
+  /** Active or most recent refresh operation affecting this ticket. */
+  refresh?: WorkspaceRefreshOperation
+  /** Optional server-localized display labels for state, recovery mode, Paseo status, and blockers. */
+  display?: WorkspaceItemDisplay
   actions: {
     reclaim: boolean
     restore: boolean
@@ -228,6 +302,7 @@ export interface ResetPaseoBindingResult {
 }
 
 export interface WorkspacesView {
+  capabilities?: WorkspaceCapabilities
   summary: {
     totalTickets: number
     presentWorktrees: number
@@ -239,6 +314,12 @@ export interface WorkspacesView {
     autoReclaimCandidates?: number
     lastAutoSweepAt?: string
     lastProbedAt?: string
+    display?: WorkspacesSummaryDisplay
+  }
+  operations?: {
+    batch?: WorkspaceBatchOperation
+    refresh?: WorkspaceRefreshOperation
+    globalRefresh?: WorkspaceRefreshOperation
   }
   items: WorkspaceItemView[]
 }

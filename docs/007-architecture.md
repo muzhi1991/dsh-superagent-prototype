@@ -336,6 +336,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/assessment.ts` | The MasterAssessor, the assessment schema and the window `orchestrator_eval` answers |
 | `src/app/execution-environment.ts` | The execution environment: its variables, a Ticket's values, the directory root and the lines of the prompt section, which `src/app/prompts.ts` fills into its template |
 | `src/app/workspace-model.ts` | Persisted and panel view types for Ticket worktree lifecycle, immutable recovery plans, snapshots and Paseo archival observations |
+| `src/app/workspace-copy.ts` | Shared pure localized workspace display labels and executor retention field specifications consumed by both host API views and panel locales |
 | `src/app/workspace-store.ts` | Isolated SQLite table DDL and 3-method repository (`get`, `byState`, `save`) sharing `Store`'s connection |
 | `src/app/workspace-http.ts` | Isolated management HTTP handlers and error-status mapping mounted into `http.ts` |
 | `src/app/workspaces.ts` | `Workspaces`: single-writer lifecycle manager for Ticket worktrees, crash reconciliation, single-ticket dehydrate/rehydrate and Paseo archival coordination |

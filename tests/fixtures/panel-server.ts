@@ -5,7 +5,8 @@
 import { afterEach, beforeEach, expect, vi } from 'vitest'
 import { z } from 'zod'
 import type { ConfigForm, ConfigFormSnapshot } from '@deepseek-ai/dsh-client-ui-settings/client'
-import type { Api, ApiResponse, RouteParams } from '../../src/app/api.ts'
+import { EXECUTOR_EXTRA_FIELDS, WORKSPACE_CAPABILITIES } from '../../src/app/workspace-copy.ts'
+import type { Api, ApiResponse, RouteParams, WorkspaceBatchOperation } from '../../src/app/api.ts'
 import { SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInPart, builtInParts, composePrompt, composeSkill, defaultPrompts,
   environmentSection, policySection, promptParts } from '../../src/app/prompts.ts'
 import type { DroppedReply, HistoryView, Problem, PromptsView, SetupView, SourceStatusRow, SourceView, StateView, ThreadPageView,
@@ -98,7 +99,7 @@ export interface PanelServer {
   misuse: string[]
   queued: Set<string>
   searching?: (query: string) => Promise<void>
-  reclaimingBatch?: (ticketIds: string[]) => Promise<void>
+  startBatchHandler?: (body: Api['POST workspaces/reclaim-batch/start']['body']) => WorkspaceBatchOperation | Promise<WorkspaceBatchOperation>
   setup: SetupView
   health: Record<string, Health>
   /** When true, all API requests return an empty 404 to simulate the host plugin being stopped. */
@@ -169,7 +170,7 @@ const settingsView = (): ApiResponse<'GET settings'> => ({
   policyVersion: 'abcdef1234567890',
   blocks: { policy: { value: server.settings.policy, revision: server.revisions.policy ?? 0 },
     eval: { value: server.settings.eval, revision: server.revisions.eval ?? 0 },
-    executor: { value: server.settings.executor, revision: server.revisions.executor ?? 0 } },
+    executor: { value: server.settings.executor, revision: server.revisions.executor ?? 0, fields: EXECUTOR_EXTRA_FIELDS } },
   sources: sourceSettings(),
   environment: { root: '/srv/dsh-superagent/work', variables: [
     { owner: 'executor', enabled: true, variables: [{ key: 'DSH_SUPERAGENT_DIR', description: { zh: '工单的执行目录',
@@ -283,11 +284,11 @@ function initial(): PanelServer {
 class Refusal { constructor(readonly status: 400 | 404 | 409 | 500, readonly body: Record<string, unknown>) {} }
 const refuse = (status: Refusal['status'], error: string, more: Record<string, unknown> = {}) => new Refusal(status, { error, ...more })
 type Query<K extends keyof Api> = Api[K] extends { query?: infer Q } ? keyof NonNullable<Q> & string : never
-type Body<K extends keyof Api> = Api[K] extends { body: infer B } ? B : undefined
+type Body<K extends keyof Api> = Api[K] extends { body: infer B } ? B : Api[K] extends { body?: infer B } ? B | undefined : undefined
 interface Request<K extends keyof Api> { params: RouteParams<K>; query: Partial<Record<Query<K>, string>>; body: Body<K> }
 type Answer<K extends keyof Api> = ApiResponse<K> | Refusal
 type Route<K extends keyof Api> = { query?: readonly Query<K>[]; answer: (request: Request<K>) => Answer<K> | Promise<Answer<K>> }
-  & (Api[K] extends { body: unknown } ? { body: true } : { body?: never })
+  & (Api[K] extends { body: unknown } ? { body: true } : Api[K] extends { body?: unknown } ? { body: 'optional' } : { body?: never })
 const page = <T>(items: T[]) => ({ items, total: items.length, next_offset: null })
 const ticketOf = (id: string) =>
   [...server.tickets.open, ...server.person, ...server.tickets.ended].find(ticket => ticket.id === id) ?? server.ticketDetails[id]
@@ -341,12 +342,22 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     server.tickets.open = []; server.person = server.person.filter(ticket => ticket.id !== params.id)
     return { stopped: true }
   } },
-  'GET workspaces': { answer: () => server.workspaces },
-  'POST workspaces/refresh': { query: ['ticketId'], answer: () => server.workspaces },
-  'POST workspaces/reclaim-batch': { body: true, answer: async ({ body }) => {
-    const ticketIds = Array.isArray(body?.ticketIds) ? body.ticketIds : []
-    await server.reclaimingBatch?.(ticketIds)
-    const ids = Array.isArray(body?.ticketIds) ? new Set<string>(body.ticketIds) : undefined
+  'GET workspaces': { answer: () => ({ capabilities: WORKSPACE_CAPABILITIES, ...server.workspaces }) },
+  'POST workspaces/refresh': { query: ['ticketId'], answer: () => ({ capabilities: WORKSPACE_CAPABILITIES, ...server.workspaces }) },
+  'POST workspaces/refresh/start': { query: ['ticketId'], answer: ({ query }) => {
+    const op = {
+      operationId: `refresh-${query.ticketId ?? 'all'}`,
+      status: 'completed' as const,
+      ...(query.ticketId ? { ticketId: query.ticketId } : {}),
+      startedAt: '2026-09-22T00:00:00Z',
+      finishedAt: '2026-09-22T00:00:01Z',
+    }
+    server.workspaces.operations = { ...server.workspaces.operations, refresh: op }
+    return op
+  } },
+  'POST workspaces/reclaim-batch': { body: true, answer: ({ body }) => {
+    const targetIds = body.targets ? body.targets.map(t => t.ticketId) : body.ticketIds
+    const ids = Array.isArray(targetIds) ? new Set<string>(targetIds) : undefined
     const reclaimed: string[] = []
     let freedBytes = 0
     for (const item of server.workspaces.items) {
@@ -357,6 +368,47 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
       freedBytes += item.directoryBytes
     }
     return { attempted: reclaimed.length, reclaimed, skipped: [], failed: [], freedBytes }
+  } },
+  'POST workspaces/reclaim-batch/start': { body: true, answer: async ({ body }) => {
+    if (server.startBatchHandler) return server.startBatchHandler(body)
+    const targetIds = body.targets ? body.targets.map(t => t.ticketId) : body.ticketIds
+    const ids = Array.isArray(targetIds) ? new Set<string>(targetIds) : undefined
+    const reclaimed: string[] = []
+    let freedBytes = 0
+    for (const item of server.workspaces.items) {
+      if (ids && !ids.has(item.ticketId)) continue
+      if (!item.actions.reclaim) continue
+      item.state = 'reclaimed'; item.generation += 1; item.actions.reclaim = false; item.actions.restore = true
+      reclaimed.push(item.ticketId)
+      freedBytes += item.directoryBytes
+    }
+    const op: WorkspaceBatchOperation = {
+      operationId: `batch-${server.requests.length}`,
+      status: 'completed',
+      retentionDays: body.retentionDays ?? null,
+      done: reclaimed.length,
+      total: reclaimed.length,
+      reclaimed,
+      skipped: [],
+      failed: [],
+      freedBytes,
+      startedAt: '2026-09-22T00:00:00Z',
+      finishedAt: '2026-09-22T00:00:01Z',
+    }
+    server.workspaces.operations = { ...server.workspaces.operations, batch: op }
+    return op
+  } },
+  'POST workspaces/reclaim-batch/stop': { body: 'optional', answer: ({ body }) => {
+    const current = server.workspaces.operations?.batch
+    if (!current || (current.status !== 'running' && current.status !== 'stopping')) {
+      return { stopping: false, ...(current ? { batch: current } : {}) }
+    }
+    if (body?.operationId && body.operationId !== current.operationId) {
+      return { stopping: false, batch: current }
+    }
+    const updated: WorkspaceBatchOperation = { ...current, status: 'stopping' }
+    server.workspaces.operations = { ...server.workspaces.operations, batch: updated }
+    return { stopping: true, batch: updated }
   } },
   'POST tickets/:id/workspace/paseo/reset': { body: true, answer: ({ params, body }) => {
     const item = server.workspaces.items.find(row => row.ticketId === params.id)
@@ -468,7 +520,8 @@ async function run<K extends keyof Api>(key: K, params: Record<string, string>, 
   const route: Route<K> = ROUTES[key]
   const read: readonly string[] = route.query ?? []
   for (const name of query.keys()) if (!read.includes(name)) server.misuse.push(`${key} with the query parameter ${name}`)
-  if ((body !== undefined) !== !!route.body) server.misuse.push(`${key} ${body === undefined ? 'without' : 'with'} a body`)
+  if (route.body === true && body === undefined) server.misuse.push(`${key} without a body`)
+  else if (!route.body && body !== undefined) server.misuse.push(`${key} with a body`)
   const values: Partial<Record<Query<K>, string>> = {}
   for (const name of route.query ?? []) { const value = query.get(name); if (value !== null) values[name] = value }
   return route.answer({ params: params as RouteParams<K>, query: values, body: body as Body<K> })

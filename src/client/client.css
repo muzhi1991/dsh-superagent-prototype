@@ -258,8 +258,9 @@ div.dt-preview-head { color: var(--dsw-alias-label-secondary); }
 .dt-modal-description { margin: -8px 0 0; padding: 0 24px; font-size: 14px; line-height: 22px; }
 .dt-modal-body { min-width: 0; min-height: 0; overflow: auto; padding: 0 24px; }
 .dt-modal-footer { display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding: 0 24px; }
-.dt-progress-box { display: flex; flex-direction: column; gap: 10px; }
+.dt-progress-card { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border: 0.5px solid var(--dsw-alias-border-l3); border-radius: 12px; background: var(--dsw-alias-bg-module-platform); }
 .dt-progress-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-primary); font-variant-numeric: tabular-nums; }
+.dt-progress-head-actions { display: inline-flex; align-items: center; gap: 8px; flex: none; }
 .dt-progress-label { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
 .dt-progress { width: 100%; height: 6px; border-radius: 999px; background: var(--dsw-alias-interactive-bg-hover); overflow: hidden; }
 .dt-progress-bar { height: 100%; border-radius: inherit; background: var(--dsw-alias-brand-primary); transition: width 180ms ease; }

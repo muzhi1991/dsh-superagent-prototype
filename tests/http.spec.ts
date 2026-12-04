@@ -109,6 +109,10 @@ it('serves workspace inventory, refresh, reclaim, restore, and snapshot deletion
     workspaces: {
       list: () => sample,
       refresh: async (ticketIds?: string[]) => { calls.push(['refresh', ticketIds]); return sample },
+      startRefresh: (ticketId?: string) => {
+        calls.push(['startRefresh', ticketId])
+        return { operationId: 'refresh-1', status: 'running', ...(ticketId ? { ticketId } : {}), startedAt: '2026-12-04T00:00:00Z' }
+      },
       reclaim: async (id: string, expectedGeneration: number) => {
         calls.push(['reclaim', id, expectedGeneration])
         if (id === 'missing') throw new WorkspaceNotFoundError('Workspace not found')
@@ -116,9 +120,17 @@ it('serves workspace inventory, refresh, reclaim, restore, and snapshot deletion
         if (id === 'blocked') throw new WorkspaceBadRequestError('Workspace has reclaim blockers')
         return { operationId: 'op-1', state: 'reclaimed', generation: expectedGeneration + 1 }
       },
+      startReclaim: (id: string, expectedGeneration: number) => {
+        calls.push(['startReclaim', id, expectedGeneration])
+        return { operationId: 'op-async-1', state: 'reclaiming', generation: expectedGeneration + 1 }
+      },
       restore: async (id: string, expectedGeneration?: number) => {
         calls.push(['restore', id, expectedGeneration])
         return { operationId: 'op-2', state: 'present', generation: (expectedGeneration ?? 0) + 1 }
+      },
+      startRestore: (id: string, expectedGeneration: number) => {
+        calls.push(['startRestore', id, expectedGeneration])
+        return { operationId: 'op-async-2', state: 'restoring', generation: expectedGeneration + 1 }
       },
       deleteSnapshot: async (id: string, generation: number, expectedGeneration: number) => {
         calls.push(['deleteSnapshot', id, generation, expectedGeneration])
@@ -127,7 +139,27 @@ it('serves workspace inventory, refresh, reclaim, restore, and snapshot deletion
       },
       reclaimBatch: async (ids?: string[], preSkipped: { ticketId: string; reason: string }[] = []) => {
         calls.push(['reclaimBatch', ids, preSkipped])
-        return { attempted: ids?.length ?? 1, reclaimed: ids ?? ['t1'], skipped: preSkipped, failed: [], freedBytes: 100 }
+        const list = ids ?? ['t1']
+        return { attempted: list.length, reclaimed: list, skipped: preSkipped, failed: [], freedBytes: list.length ? 100 : 0 }
+      },
+      startReclaimBatch: (opts?: { retentionDays?: number | null; targets?: unknown[]; preSkipped?: { ticketId: string; reason: string }[] }) => {
+        calls.push(['startReclaimBatch', opts])
+        return {
+          operationId: 'batch-1',
+          status: 'running',
+          retentionDays: opts?.retentionDays ?? null,
+          done: 0,
+          total: opts?.targets?.length ?? 1,
+          reclaimed: [],
+          skipped: opts?.preSkipped ?? [],
+          failed: [],
+          freedBytes: 0,
+          startedAt: '2026-12-04T00:00:00Z',
+        }
+      },
+      stopReclaimBatch: (operationId?: string) => {
+        calls.push(['stopReclaimBatch', operationId])
+        return { stopping: true }
       },
       resetPaseoBinding: async (id: string, expectedGeneration: number) => {
         calls.push(['resetPaseoBinding', id, expectedGeneration])
@@ -138,10 +170,22 @@ it('serves workspace inventory, refresh, reclaim, restore, and snapshot deletion
   expect(await call('GET', 'workspaces')).toEqual({ status: 200, body: sample })
   expect(await call('POST', 'workspaces/refresh')).toEqual({ status: 200, body: sample })
   expect(await call('POST', 'workspaces/refresh?ticketId=t1')).toEqual({ status: 200, body: sample })
-  // Strict batch reclaim validation: bad JSON -> 400, unknown key -> 400, empty `{}` -> 400, `[]` -> no-op, missing ID -> skipped (not 404).
+  expect(await call('POST', 'workspaces/refresh/start')).toEqual({
+    status: 200, body: { operationId: 'refresh-1', status: 'running', startedAt: '2026-12-04T00:00:00Z' },
+  })
+  expect(await call('POST', 'workspaces/refresh/start?ticketId=t1')).toEqual({
+    status: 200, body: { operationId: 'refresh-1', status: 'running', ticketId: 't1', startedAt: '2026-12-04T00:00:00Z' },
+  })
+  expect(await call('POST', 'workspaces/refresh/start?ticketId=unknown')).toEqual({ status: 404, body: { error: 'Ticket not found' } })
+  // Strict batch reclaim validation: bad JSON -> 400, unknown key -> 400, empty `{}` -> 400, contradictory selectors -> 400.
   expect(await call('POST', 'workspaces/reclaim-batch', 'not json')).toMatchObject({ status: 400 })
   expect(await call('POST', 'workspaces/reclaim-batch', { ticketId: ['t1'] })).toMatchObject({ status: 400 })
   expect(await call('POST', 'workspaces/reclaim-batch', {})).toMatchObject({ status: 400 })
+  expect(await call('POST', 'workspaces/reclaim-batch/start', { all: true, retentionDays: 7 })).toMatchObject({ status: 400 })
+  expect(await call('POST', 'workspaces/reclaim-batch/start', { targets: [], ticketIds: [] })).toMatchObject({ status: 400 })
+  expect(await call('POST', 'workspaces/reclaim-batch/start', {
+    targets: [{ ticketId: 't1', expectedGeneration: 1 }, { ticketId: 't1', expectedGeneration: 2 }],
+  })).toMatchObject({ status: 400 })
   expect(await call('POST', 'workspaces/reclaim-batch', { ticketIds: [] })).toEqual({
     status: 200, body: { attempted: 0, reclaimed: [], skipped: [], failed: [], freedBytes: 0 },
   })
@@ -150,6 +194,17 @@ it('serves workspace inventory, refresh, reclaim, restore, and snapshot deletion
     body: { attempted: 1, reclaimed: ['t1'], skipped: [{ ticketId: 'unknown', reason: 'ticket_not_found' }], failed: [], freedBytes: 100 },
   })
   expect(await call('POST', 'workspaces/reclaim-batch', { all: true })).toMatchObject({ status: 200, body: { reclaimed: ['t1'] } })
+  expect(await call('POST', 'workspaces/reclaim-batch/start', {
+    retentionDays: 7,
+    targets: [{ ticketId: 't1', expectedGeneration: 2 }, { ticketId: 'unknown', expectedGeneration: 0 }],
+  })).toMatchObject({
+    status: 200,
+    body: { operationId: 'batch-1', status: 'running', retentionDays: 7, skipped: [{ ticketId: 'unknown', reason: 'ticket_not_found' }] },
+  })
+  // Batch stop accepts empty body, `{ operationId }`, and rejects malformed non-empty JSON.
+  expect(await call('POST', 'workspaces/reclaim-batch/stop')).toEqual({ status: 200, body: { stopping: true } })
+  expect(await call('POST', 'workspaces/reclaim-batch/stop', { operationId: 'batch-1' })).toEqual({ status: 200, body: { stopping: true } })
+  expect(await call('POST', 'workspaces/reclaim-batch/stop', 'not json')).toMatchObject({ status: 400 })
   expect(await call('POST', 'tickets/t1/workspace/paseo/reset', { expectedGeneration: 2 })).toEqual({
     status: 200, body: { ticketId: 't1', generation: 3, creationGeneration: 1, label: 'b-t1-g1', uncertainRequests: [] },
   })
@@ -159,22 +214,108 @@ it('serves workspace inventory, refresh, reclaim, restore, and snapshot deletion
   expect(await call('POST', 'tickets/stale/workspace/reclaim', { expectedGeneration: 1 })).toEqual({ status: 409, body: { error: 'Workspace generation mismatch' } })
   expect(await call('POST', 'tickets/blocked/workspace/reclaim', { expectedGeneration: 1 })).toEqual({ status: 400, body: { error: 'Workspace has reclaim blockers' } })
   expect(await call('POST', 'tickets/t1/workspace/reclaim', { expectedGeneration: 2 })).toEqual({ status: 200, body: { operationId: 'op-1', state: 'reclaimed', generation: 3 } })
+  expect(await call('POST', 'tickets/t1/workspace/reclaim', { expectedGeneration: 2, async: true })).toEqual({ status: 200, body: { operationId: 'op-async-1', state: 'reclaiming', generation: 3 } })
   expect(await call('POST', 'tickets/t1/workspace/restore', { expectedGeneration: 3 })).toEqual({ status: 200, body: { operationId: 'op-2', state: 'present', generation: 4 } })
+  expect(await call('POST', 'tickets/t1/workspace/restore', { expectedGeneration: 3, async: true })).toEqual({ status: 200, body: { operationId: 'op-async-2', state: 'restoring', generation: 4 } })
   expect(await call('POST', 'tickets/t1/workspace/snapshots/delete', { generation: 0 })).toMatchObject({ status: 400, body: { issues: [{ path: 'expectedGeneration' }] } })
   expect(await call('POST', 'tickets/t1/workspace/snapshots/delete', { generation: 1, expectedGeneration: 4 })).toEqual({ status: 409, body: { error: 'Cannot delete active snapshot' } })
   expect(await call('POST', 'tickets/t1/workspace/snapshots/delete', { generation: 0, expectedGeneration: 4 })).toEqual({ status: 200, body: { deleted: true, generation: 5 } })
   expect(calls).toEqual([
     ['refresh', undefined],
     ['refresh', ['t1']],
+    ['startRefresh', undefined],
+    ['startRefresh', 't1'],
+    ['reclaimBatch', [], []],
     ['reclaimBatch', ['t1'], [{ ticketId: 'unknown', reason: 'ticket_not_found' }]],
     ['reclaimBatch', undefined, []],
+    ['startReclaimBatch', { retentionDays: 7, targets: [{ ticketId: 't1', expectedGeneration: 2 }], preSkipped: [{ ticketId: 'unknown', reason: 'ticket_not_found' }] }],
+    ['stopReclaimBatch', undefined],
+    ['stopReclaimBatch', 'batch-1'],
     ['resetPaseoBinding', 't1', 2],
     ['reclaim', 'missing', 1],
     ['reclaim', 'stale', 1],
     ['reclaim', 'blocked', 1],
     ['reclaim', 't1', 2],
+    ['startReclaim', 't1', 2],
     ['restore', 't1', 3],
+    ['startRestore', 't1', 3],
     ['deleteSnapshot', 't1', 1, 4],
     ['deleteSnapshot', 't1', 0, 4],
   ])
+})
+
+it('includes executor retention field metadata in GET settings while preserving value and revision', async () => {
+  const settings = SettingsSchema.parse({})
+  const call = serve({
+    store: {
+      settings: () => settings,
+      blockRevision: () => 2,
+      get: () => undefined,
+    },
+    sources: {
+      instances: () => [],
+      kind: () => undefined,
+      environments: () => [],
+      declarations: () => [],
+    },
+    health: {},
+    configured: () => false,
+    machine: { stateDir: '/srv/dsh-superagent' },
+  })
+  const res = await call('GET', 'settings')
+  expect(res.status).toBe(200)
+  const executorBlock = (res.body.blocks as Record<string, Record<string, unknown>>).executor!
+  expect(executorBlock.value).toEqual(settings.executor)
+  expect(executorBlock.revision).toBe(2)
+  expect(executorBlock.fields).toEqual([
+    expect.objectContaining({
+      key: 'worktreeAutoReclaim',
+      type: 'select',
+      section: { zh: '工作区自动回收策略', en: 'Worktree retention policy' },
+      options: [
+        { value: 'off', label: { zh: '关闭', en: 'Off' } },
+        { value: 'dry-run', label: { zh: '仅预览候选（dry-run）', en: 'Dry-run' } },
+        { value: 'auto', label: { zh: '自动回收', en: 'Automatic' } },
+      ],
+    }),
+    expect.objectContaining({
+      key: 'worktreeRetentionDays',
+      type: 'number',
+      section: { zh: '工作区自动回收策略', en: 'Worktree retention policy' },
+      min: 1,
+      max: 30,
+    }),
+  ])
+  // Type-level check (P2 #6): older server responses omitting `fields` remain assignable to SettingsView['blocks']['executor'].
+  const legacyExecutor: import('../src/app/views/settings.ts').SettingsView['blocks']['executor'] = {
+    value: settings.executor,
+    revision: 2,
+  }
+  expect(legacyExecutor.fields).toBeUndefined()
+})
+
+it('returns 409 on both sync and async empty batch selectors when a batch or auto-sweep is active', async () => {
+  const busy = () => { throw new WorkspaceConflictError('A batch reclaim or auto-sweep is already in progress') }
+  const call = serve({
+    store: { tickets: { get: (id: string) => ({ id }) } },
+    workspaces: {
+      list: () => ({ summary: { totalTickets: 0, presentWorktrees: 0, reclaimedWorktrees: 0, totalWorktreeBytes: 0, totalSnapshots: 0, totalSnapshotBytes: 0 }, items: [] }),
+      refresh: async () => ({ summary: { totalTickets: 0, presentWorktrees: 0, reclaimedWorktrees: 0, totalWorktreeBytes: 0, totalSnapshots: 0, totalSnapshotBytes: 0 }, items: [] }),
+      startRefresh: () => ({ operationId: 'r1', status: 'running', startedAt: '2026-12-04T00:00:00Z' }),
+      item: () => undefined,
+      reclaim: async () => ({ operationId: 'o1', state: 'reclaimed', generation: 1 }),
+      startReclaim: () => ({ operationId: 'o1', state: 'reclaiming', generation: 1 }),
+      restore: async () => ({ operationId: 'o2', state: 'present', generation: 2 }),
+      startRestore: () => ({ operationId: 'o2', state: 'restoring', generation: 2 }),
+      deleteSnapshot: async () => ({ deleted: true, generation: 2 }),
+      resetPaseoBinding: async () => ({ ticketId: 't1', generation: 2, creationGeneration: 1, label: 'l', uncertainRequests: [] }),
+      reclaimBatch: async () => busy(),
+      startReclaimBatch: () => busy(),
+      stopReclaimBatch: () => ({ stopping: true }),
+    },
+  })
+  expect(await call('POST', 'workspaces/reclaim-batch', { ticketIds: [] })).toMatchObject({ status: 409 })
+  expect(await call('POST', 'workspaces/reclaim-batch', { targets: [] })).toMatchObject({ status: 409 })
+  expect(await call('POST', 'workspaces/reclaim-batch/start', { ticketIds: [] })).toMatchObject({ status: 409 })
+  expect(await call('POST', 'workspaces/reclaim-batch/start', { targets: [] })).toMatchObject({ status: 409 })
 })

@@ -1,5 +1,5 @@
 /** Ticket detail page: stage and actions, Mandate details, undelivered/delivered Inputs, subscribed Threads, and Assignments. */
-import { useState, type ReactNode } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import { ApiError, usePoll, type TicketPageView } from './api.ts'
 import { DisclosureRow, Dot, Icon, Tag, type IconName } from './controls.tsx'
 import { decisionMark, reportDot, ticketMark } from './marks.ts'
@@ -108,7 +108,16 @@ function MandateDetails({ ticket, actor }: { ticket: TicketPageView; actor: stri
 
 export function TicketPage({ id }: { id: string }) {
   const { t, call } = usePanel()
-  const { data, error, reload } = usePoll(() => call('GET tickets/:id', { id }), [id])
+  const [fastPoll, setFastPoll] = useState(false)
+  const { data, error, reload } = usePoll(() => call('GET tickets/:id', { id }), [id], fastPoll ? 1000 : 5000)
+  const wsBusy = Boolean(data?.workspace && (
+    data.workspace.state === 'reclaiming'
+    || data.workspace.state === 'restoring'
+    || data.workspace.refresh?.status === 'running'
+  ))
+  useEffect(() => {
+    if (wsBusy !== fastPoll) setFastPoll(wsBusy)
+  }, [wsBusy, fastPoll])
   const after = async (request: Promise<unknown>) => { await request; await reload() }
   if (!data) return <><PageHead
     title={t('term.ticket')} />{error instanceof ApiError && error.missing ? <Hint>{t('ticketNotFound')}</Hint> : <LoadState

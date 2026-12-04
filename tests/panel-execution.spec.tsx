@@ -3,7 +3,7 @@
 import { act } from 'react'
 import { expect, it } from 'vitest'
 import { en, zh } from '../src/client/locales.ts'
-import { usePanel, mount, remount, settle, all, find, tab, click, type, text, field, at } from './fixtures/panel.tsx'
+import { usePanel, mount, remount, all, find, tab, click, type, text, field, at } from './fixtures/panel.tsx'
 import { MEMBER, server, ticketSummary, threadSummary } from './fixtures/panel-server.ts'
 
 usePanel()
@@ -323,7 +323,7 @@ it('lazy-loads workspace inventory on Execution and lets an operator refresh, re
   expect(text()).toContain('agent/demo-t0')
 
   await click(zh.workspaceRefresh)
-  expect(server.requests.some(request => request.path === 'workspaces/refresh' && request.method === 'POST')).toBe(true)
+  expect(server.requests.some(request => request.path === 'workspaces/refresh/start' && request.method === 'POST')).toBe(true)
 
   // Phase 2: Reset broken Paseo binding shows uncertain request warning and posts to reset route.
   await click(zh.workspaceResetPaseo)
@@ -336,7 +336,7 @@ it('lazy-loads workspace inventory on Execution and lets an operator refresh, re
 
   // Phase 2: Batch reclaim modal offers 30/14/7/3d retention scopes + All, keeps the outer button count/size
   // in sync with the chosen scope (including after Cancel), disables Confirm when range is empty,
-  // and sends only the tickets matching the chosen scope (`7d` keeps `t-recent` and reclaims only `t0`).
+  // and posts server-enforced retentionDays + frozen targets with expectedGeneration to `reclaim-batch/start`.
   await click(zh.workspaceBatchReclaim.replace('{count}', '1').replace('{size}', '2.0 KB'))
   const dialog = document.querySelector('[role="dialog"]')!
   for (const label of [
@@ -358,25 +358,30 @@ it('lazy-loads workspace inventory on Execution and lets an operator refresh, re
   await click(zh['workspaceBatchScope.7'])
   expect(find(zh.confirm).hasAttribute('disabled')).toBe(false)
   await click(zh.confirm)
-  expect(server.requests.find(request => request.path === 'workspaces/reclaim-batch')).toMatchObject({
+  expect(server.requests.find(request => request.path === 'workspaces/reclaim-batch/start')).toMatchObject({
     method: 'POST',
-    body: { ticketIds: ['t0'] },
+    body: { retentionDays: 7, targets: [{ ticketId: 't0', expectedGeneration: 2 }] },
   })
-  // Selecting `全部可回收` updates outer button to `(2 个 · 3.0 KB)` and serially sends `t0` then `t-recent`!
+  // Selecting `全部可回收` updates outer button to `(2 个 · 3.0 KB)` and sends `retentionDays: null` + BOTH frozen targets!
   server.workspaces.items[0]!.state = 'present'
   server.workspaces.items[0]!.actions.reclaim = true
   server.workspaces.items[0]!.generation = 2
   await click(zh.workspaceRefresh)
   await click(zh.workspaceBatchReclaim.replace('{count}', '1').replace('{size}', '2.0 KB'))
   await click(zh['workspaceBatchScope.all'])
-  const beforeAll = server.requests.filter(request => request.path === 'workspaces/reclaim-batch').length
   await click(zh.confirm)
-  expect(server.requests.filter(request => request.path === 'workspaces/reclaim-batch').slice(beforeAll)).toEqual([
-    { path: 'workspaces/reclaim-batch', method: 'POST', body: { ticketIds: ['t0'] } },
-    { path: 'workspaces/reclaim-batch', method: 'POST', body: { ticketIds: ['t-recent'] } },
-  ])
+  expect(server.requests.filter(request => request.path === 'workspaces/reclaim-batch/start').at(-1)).toMatchObject({
+    method: 'POST',
+    body: {
+      retentionDays: null,
+      targets: [
+        { ticketId: 't0', expectedGeneration: 2 },
+        { ticketId: 't-recent', expectedGeneration: 2 },
+      ],
+    },
+  })
 
-  // Reset mock item back to present so single-ticket reclaim + snapshot delete assertions run cleanly.
+  // Reset mock item back to present so single-ticket async reclaim + snapshot delete assertions run cleanly.
   server.workspaces.items[0]!.state = 'present'
   server.workspaces.items[0]!.actions.reclaim = true
   server.workspaces.items[0]!.generation = 2
@@ -386,7 +391,7 @@ it('lazy-loads workspace inventory on Execution and lets an operator refresh, re
   await click(zh.confirm)
   expect(server.requests.find(request => request.path === 'tickets/t0/workspace/reclaim')).toMatchObject({
     method: 'POST',
-    body: { expectedGeneration: 2 },
+    body: { expectedGeneration: 2, async: true },
   })
 
   await click(zh.workspaceDeleteSnapshot.replace('{generation}', '1'))
@@ -397,18 +402,18 @@ it('lazy-loads workspace inventory on Execution and lets an operator refresh, re
   })
 
   // Ticket detail page renders workspace disclosure inside .dt-details without breaking section headings,
-  // and scopes its refresh button to just this ticketId!
+  // scopes its async refresh button to just this ticketId, and passes `async: true` on restore!
   at({ page: 'execution', id: 't1' })
   await remount()
   expect(all('.dt-section-title').map(title => title.querySelector('.dt-section-name')?.textContent)).toEqual(['授权详情', '未送达的输入', '订阅的线程'])
   await click(`${zh.workspaceStorage} · ${zh['workspaceState.reclaimed']}`)
   await click(zh.workspaceRefresh)
-  expect(server.requests.some(request => request.path === 'workspaces/refresh?ticketId=t1' && request.method === 'POST')).toBe(true)
+  expect(server.requests.some(request => request.path === 'workspaces/refresh/start?ticketId=t1' && request.method === 'POST')).toBe(true)
   await click(zh.workspaceRestore)
   await click(zh.confirm)
   expect(server.requests.find(request => request.path === 'tickets/t1/workspace/restore')).toMatchObject({
     method: 'POST',
-    body: { expectedGeneration: 2 },
+    body: { expectedGeneration: 2, async: true },
   })
 
   // Phase 2: Execution settings saves worktree auto-reclaim mode and retention days,
@@ -433,7 +438,7 @@ it('lazy-loads workspace inventory on Execution and lets an operator refresh, re
   sessionStorage.removeItem('dsh-superagent:workspaces-open')
 })
 
-it('shows live per-item progress during batch reclaim and lets an operator stop remaining worktrees', async () => {
+it('renders server-managed batch progress across tab switches and remounts, and stops remaining via server endpoint', async () => {
   const nowMs = Date.now()
   const tenDaysAgo = new Date(nowMs - 10 * 24 * 60 * 60 * 1000).toISOString()
   const fiveDaysAgo = new Date(nowMs - 5 * 24 * 60 * 60 * 1000).toISOString()
@@ -481,13 +486,23 @@ it('shows live per-item progress during batch reclaim and lets an operator stop 
     ],
   }
 
-  let releaseFirst!: () => void
-  let releaseSecond!: () => void
-  const firstInFlight = new Promise<void>(resolve => { releaseFirst = resolve })
-  const secondInFlight = new Promise<void>(resolve => { releaseSecond = resolve })
-  server.reclaimingBatch = async ids => {
-    if (ids[0] === 't0') await firstInFlight
-    else if (ids[0] === 't-mid') await secondInFlight
+  server.startBatchHandler = body => {
+    const op = {
+      operationId: 'batch-live-1',
+      status: 'running' as const,
+      retentionDays: body.retentionDays ?? null,
+      done: 0,
+      total: 3,
+      currentTicketId: 't0',
+      currentTitle: '旧工单',
+      reclaimed: [],
+      skipped: [],
+      failed: [],
+      freedBytes: 0,
+      startedAt: '2026-09-22T00:00:00Z',
+    }
+    server.workspaces.operations = { ...server.workspaces.operations, batch: op }
+    return op
   }
 
   sessionStorage.removeItem('dsh-superagent:workspaces-open')
@@ -496,33 +511,40 @@ it('shows live per-item progress during batch reclaim and lets an operator stop 
   await click(zh.workspaceStorage)
   await click(zh.workspaceBatchReclaim.replace('{count}', '1').replace('{size}', '2.0 KB'))
   await click(zh['workspaceBatchScope.all'])
+  await click(zh.confirm)
 
-  // Trigger batch reclaim without awaiting settle so we can inspect the in-flight progress modal.
-  await act(async () => { find(zh.confirm).click() })
-  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+  // Modal closes immediately and inline server-driven progress card is visible.
+  expect(document.querySelector('[role="dialog"]')).toBeNull()
+  const bar = () => document.querySelector('[role="progressbar"]')!
+  expect(bar().getAttribute('aria-valuemin')).toBe('0')
+  expect(bar().getAttribute('aria-valuemax')).toBe('3')
+  expect(bar().getAttribute('aria-valuenow')).toBe('0')
+  expect(text()).toContain(zh.workspaceBatchProgress.replace('{done}', '0').replace('{total}', '3'))
+  expect(text()).toContain(zh.workspaceBatchCurrent.replace('{title}', '旧工单'))
 
-  const dialog = document.querySelector('[role="dialog"]')!
-  const bar = dialog.querySelector('[role="progressbar"]')!
-  expect(bar.getAttribute('aria-valuemin')).toBe('0')
-  expect(bar.getAttribute('aria-valuemax')).toBe('3')
-  expect(bar.getAttribute('aria-valuenow')).toBe('0')
-  expect(dialog.textContent).toContain(zh.workspaceBatchProgress.replace('{done}', '0').replace('{total}', '3'))
-  expect(dialog.textContent).toContain('0%')
-  // Oldest item (`t0`) runs first even though `t-recent` appeared earlier in the list.
-  expect(dialog.textContent).toContain(zh.workspaceBatchCurrent.replace('{title}', '旧工单'))
-  // Modal cannot be accidentally dismissed via close button or Escape while running.
-  expect(dialog.querySelector('.dt-modal-close')).toBeNull()
-  await act(async () => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })) })
-  expect(document.querySelector('[role="dialog"]')).not.toBeNull()
-
-  // Release `t0` -> progress advances live to 1/3 (33%) and switches current item to `t-mid`.
-  releaseFirst()
-  await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
-  expect(bar.getAttribute('aria-valuenow')).toBe('1')
-  expect(dialog.textContent).toContain(zh.workspaceBatchProgress.replace('{done}', '1').replace('{total}', '3'))
-  expect(dialog.textContent).toContain('33%')
-  expect(dialog.textContent).toContain(zh.workspaceBatchCurrent.replace('{title}', '中间工单'))
-  expect(dialog.textContent).toContain(
+  // Advance server progress to 1/3 and switch tabs (Overview -> Execution) and remount: progress stays in sync!
+  server.workspaces.operations = {
+    batch: {
+      operationId: 'batch-live-1',
+      status: 'running',
+      retentionDays: null,
+      done: 1,
+      total: 3,
+      currentTicketId: 't-mid',
+      currentTitle: '中间工单',
+      reclaimed: ['t0'],
+      skipped: [],
+      failed: [],
+      freedBytes: 2048,
+      startedAt: '2026-09-22T00:00:00Z',
+    },
+  }
+  await click(tab(zh['tab.overview']))
+  await click(tab(zh['tab.execution']))
+  expect(bar().getAttribute('aria-valuenow')).toBe('1')
+  expect(text()).toContain('33%')
+  expect(text()).toContain(zh.workspaceBatchCurrent.replace('{title}', '中间工单'))
+  expect(text()).toContain(
     zh.workspaceBatchProgressStats
       .replace('{reclaimed}', '1')
       .replace('{skipped}', '0')
@@ -530,28 +552,190 @@ it('shows live per-item progress during batch reclaim and lets an operator stop 
       .replace('{size}', '2.0 KB'),
   )
 
-  // Request stop remaining while `t-mid` is still in flight.
-  const stopBtn = find(zh.workspaceBatchStop)
-  await act(async () => { stopBtn.click() })
-  expect(stopBtn.hasAttribute('disabled')).toBe(true)
-  expect(dialog.textContent).toContain(zh.workspaceBatchStopping.replace('{title}', '中间工单'))
+  // Remounting (simulating a second client or reload) shows the exact same live progress card!
+  await remount()
+  expect(bar().getAttribute('aria-valuenow')).toBe('1')
+  expect(text()).toContain(zh.workspaceBatchCurrent.replace('{title}', '中间工单'))
 
-  // Release `t-mid`; batch stops cleanly without starting `t-recent`, closes modal, and reports stopped summary.
-  releaseSecond()
-  await settle()
-  expect(document.querySelector('[role="dialog"]')).toBeNull()
-  expect(server.requests.filter(request => request.path === 'workspaces/reclaim-batch')).toEqual([
-    { path: 'workspaces/reclaim-batch', method: 'POST', body: { ticketIds: ['t0'] } },
-    { path: 'workspaces/reclaim-batch', method: 'POST', body: { ticketIds: ['t-mid'] } },
-  ])
-  expect(document.querySelector('[role="status"]')?.textContent).toBe(
+  // Clicking Stop remaining posts `{ operationId }` to `/reclaim-batch/stop` and enters stopping state.
+  await click(zh.workspaceBatchStop)
+  expect(server.requests.find(request => request.path === 'workspaces/reclaim-batch/stop')).toEqual({
+    path: 'workspaces/reclaim-batch/stop',
+    method: 'POST',
+    body: { operationId: 'batch-live-1' },
+  })
+  expect(find(zh.workspaceBatchStop).hasAttribute('disabled')).toBe(true)
+  expect(text()).toContain(zh.workspaceBatchStopping.replace('{title}', '中间工单'))
+
+  // Server finishes current ticket and transitions batch to `stopped` WHILE user is away on Overview:
+  // returning to Execution still shows the terminal toast ONCE, and a second remount does not duplicate it!
+  await click(tab(zh['tab.overview']))
+  server.workspaces.operations = {
+    batch: {
+      operationId: 'batch-live-1',
+      status: 'stopped',
+      retentionDays: null,
+      done: 2,
+      total: 3,
+      reclaimed: ['t0', 't-mid'],
+      skipped: [],
+      failed: [],
+      freedBytes: 3072,
+      startedAt: '2026-09-22T00:00:00Z',
+      finishedAt: '2026-09-22T00:00:05Z',
+    },
+  }
+  await click(tab(zh['tab.execution']))
+  expect(document.querySelector('[role="progressbar"]')).toBeNull()
+  const expectedToast = zh.workspaceBatchStoppedDone
+    .replace('{done}', '2')
+    .replace('{total}', '3')
+    .replace('{reclaimed}', '2')
+    .replace('{size}', '3.0 KB')
+    .replace('{skipped}', '0')
+    .replace('{failed}', '0')
+  expect(document.querySelector('[role="status"]')?.textContent).toBe(expectedToast)
+  // Second remount must NOT repeat the already-notified terminal batch toast.
+  await remount()
+  expect(document.querySelector('[role="status"]')).toBeNull()
+
+  // P2 #5: Async background refresh failure surfaces on both list and detail without repeating across polls,
+  // and single-ticket `lastOperation` failure surfaces even when `lastError` is absent.
+  server.workspaces.items[0]!.lastError = undefined
+  server.workspaces.items[0]!.lastOperation = {
+    operationId: 'reclaim-reverted-1',
+    kind: 'reclaim',
+    status: 'failed',
+    startedAt: '2026-09-22T00:00:00Z',
+    finishedAt: '2026-09-22T00:00:01Z',
+    error: "Reclaim reverted to state 'present'",
+  }
+  server.workspaces.operations = {
+    refresh: {
+      operationId: 'refresh-fail-list',
+      status: 'running',
+      startedAt: '2026-09-22T00:00:00Z',
+    },
+  }
+  await remount()
+  expect(text()).toContain("Reclaim reverted to state 'present'")
+  server.workspaces.operations = {
+    refresh: {
+      operationId: 'refresh-fail-list',
+      status: 'failed',
+      startedAt: '2026-09-22T00:00:00Z',
+      finishedAt: '2026-09-22T00:00:02Z',
+      error: 'list probe crashed',
+    },
+  }
+  await remount()
+  expect(document.querySelector('[role="status"]')?.textContent).toBe('list probe crashed')
+  await remount()
+  expect(document.querySelector('[role="status"]')).toBeNull()
+
+  // P2 #4 (round 2): When BOTH an observed batch (`stopped`) AND an observed refresh (`failed`) reach terminal state
+  // in the SAME GET poll, both messages are shown together in the toast and neither repeats on remount!
+  server.workspaces.operations = {
+    batch: {
+      operationId: 'batch-combo-1',
+      status: 'running',
+      retentionDays: null,
+      done: 0,
+      total: 1,
+      currentTicketId: 't0',
+      currentTitle: '旧工单',
+      reclaimed: [],
+      skipped: [],
+      failed: [],
+      freedBytes: 0,
+      startedAt: '2026-09-22T00:00:00Z',
+    },
+    refresh: {
+      operationId: 'refresh-combo-1',
+      status: 'running',
+      startedAt: '2026-09-22T00:00:00Z',
+    },
+  }
+  await remount()
+  server.workspaces.operations = {
+    batch: {
+      operationId: 'batch-combo-1',
+      status: 'stopped',
+      retentionDays: null,
+      done: 0,
+      total: 1,
+      reclaimed: [],
+      skipped: [],
+      failed: [],
+      freedBytes: 0,
+      startedAt: '2026-09-22T00:00:00Z',
+      finishedAt: '2026-09-22T00:00:02Z',
+    },
+    refresh: {
+      operationId: 'refresh-combo-1',
+      status: 'failed',
+      startedAt: '2026-09-22T00:00:00Z',
+      finishedAt: '2026-09-22T00:00:02Z',
+      error: 'combo refresh error',
+    },
+  }
+  await remount()
+  const comboToast = document.querySelector('[role="status"]')?.textContent ?? ''
+  expect(comboToast).toContain(
     zh.workspaceBatchStoppedDone
-      .replace('{done}', '2')
-      .replace('{total}', '3')
-      .replace('{reclaimed}', '2')
-      .replace('{size}', '3.0 KB')
+      .replace('{done}', '0')
+      .replace('{total}', '1')
+      .replace('{reclaimed}', '0')
+      .replace('{size}', '0 B')
       .replace('{skipped}', '0')
       .replace('{failed}', '0'),
   )
+  expect(comboToast).toContain('combo refresh error')
+  await remount()
+  expect(document.querySelector('[role="status"]')).toBeNull()
+
+  // Ticket detail async refresh failure also surfaces once and shows `lastOperation.error`.
+  server.ticketDetails.t1 = {
+    ...server.ticketDetails.t1!,
+    workspace: {
+      ...makeItem('t1', '修复回归', twoDaysAgo, 1024),
+      refresh: {
+        operationId: 'refresh-fail-t1',
+        status: 'running',
+        ticketId: 't1',
+        startedAt: '2026-09-22T00:00:00Z',
+      },
+      lastOperation: {
+        operationId: 'reclaim-fail-t1',
+        kind: 'reclaim',
+        status: 'failed',
+        startedAt: '2026-09-22T00:00:00Z',
+        finishedAt: '2026-09-22T00:00:01Z',
+        error: 'detail reclaim reverted',
+      },
+    },
+  }
+  at({ page: 'execution', id: 't1' })
+  await remount()
+  await click(`${zh.workspaceStorage} · ${zh['workspaceState.present']}`)
+  expect(text()).toContain('detail reclaim reverted')
+  server.ticketDetails.t1 = {
+    ...server.ticketDetails.t1!,
+    workspace: {
+      ...server.ticketDetails.t1!.workspace!,
+      refresh: {
+        operationId: 'refresh-fail-t1',
+        status: 'failed',
+        ticketId: 't1',
+        startedAt: '2026-09-22T00:00:00Z',
+        finishedAt: '2026-09-22T00:00:02Z',
+        error: 'detail probe crashed',
+      },
+    },
+  }
+  await remount()
+  expect(document.querySelector('[role="status"]')?.textContent).toBe('detail probe crashed')
+  await remount()
+  expect(document.querySelector('[role="status"]')).toBeNull()
   sessionStorage.removeItem('dsh-superagent:workspaces-open')
 })
