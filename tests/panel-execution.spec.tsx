@@ -334,9 +334,10 @@ it('lazy-loads workspace inventory on Execution and lets an operator refresh, re
     body: { expectedGeneration: 2 },
   })
 
-  // Phase 2: Batch reclaim modal offers 30/14/7/3d retention scopes + All, disables Confirm when range is empty,
+  // Phase 2: Batch reclaim modal offers 30/14/7/3d retention scopes + All, keeps the outer button count/size
+  // in sync with the chosen scope (including after Cancel), disables Confirm when range is empty,
   // and sends only the tickets matching the chosen scope (`7d` keeps `t-recent` and reclaims only `t0`).
-  await click(zh.workspaceBatchReclaim.replace('{count}', '2').replace('{size}', '3.0 KB'))
+  await click(zh.workspaceBatchReclaim.replace('{count}', '1').replace('{size}', '2.0 KB'))
   const dialog = document.querySelector('[role="dialog"]')!
   for (const label of [
     zh['workspaceBatchScope.30'],
@@ -347,10 +348,13 @@ it('lazy-loads workspace inventory on Execution and lets an operator refresh, re
   ]) {
     expect(dialog.textContent).toContain(label)
   }
-  // 30d retention matches 0 items -> Confirm button disabled!
+  // 30d retention matches 0 items -> Confirm disabled; canceling updates outer button to `(0 个 · 0 B)`!
   await click(zh['workspaceBatchScope.30'])
   expect(find(zh.confirm).hasAttribute('disabled')).toBe(true)
-  // 7d retention matches ONLY `t0` (10 days old), keeping `t-recent` (2 days old)!
+  await click(zh.cancel)
+  expect(text()).toContain(zh.workspaceBatchReclaim.replace('{count}', '0').replace('{size}', '0 B'))
+  // Re-open, select 7d retention -> matches ONLY `t0` (10 days old), keeping `t-recent` (2 days old)!
+  await click(zh.workspaceBatchReclaim.replace('{count}', '0').replace('{size}', '0 B'))
   await click(zh['workspaceBatchScope.7'])
   expect(find(zh.confirm).hasAttribute('disabled')).toBe(false)
   await click(zh.confirm)
@@ -358,12 +362,12 @@ it('lazy-loads workspace inventory on Execution and lets an operator refresh, re
     method: 'POST',
     body: { ticketIds: ['t0'] },
   })
-  // Selecting `全部可回收` includes BOTH `t0` (reset below) and `t-recent`!
+  // Selecting `全部可回收` updates outer button to `(2 个 · 3.0 KB)` and sends BOTH `t0` and `t-recent`!
   server.workspaces.items[0]!.state = 'present'
   server.workspaces.items[0]!.actions.reclaim = true
   server.workspaces.items[0]!.generation = 2
   await click(zh.workspaceRefresh)
-  await click(zh.workspaceBatchReclaim.replace('{count}', '2').replace('{size}', '3.0 KB'))
+  await click(zh.workspaceBatchReclaim.replace('{count}', '1').replace('{size}', '2.0 KB'))
   await click(zh['workspaceBatchScope.all'])
   await click(zh.confirm)
   expect(server.requests.filter(request => request.path === 'workspaces/reclaim-batch').at(-1)).toMatchObject({

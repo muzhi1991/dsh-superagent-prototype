@@ -141,7 +141,6 @@ function BatchReclaimControl({ reclaimable, onDone }: { reclaimable: WorkspaceIt
   const { t, call, notify } = usePanel()
   const [open, setOpen] = useState(false)
   const [scope, setScope] = useState<BatchScope>('7')
-  const totalBytes = reclaimable.reduce((sum, item) => sum + item.directoryBytes, 0)
   const nowMs = Date.now()
   const selected = scope === 'all'
     ? reclaimable
@@ -174,7 +173,7 @@ function BatchReclaimControl({ reclaimable, onDone }: { reclaimable: WorkspaceIt
       : t('workspaceBatchReclaimEmptyRange', { days: scope, kept: String(kept) })
   return <>
     <Button variant="outline" size="sm" icon={<Icon name="trash" size={14} />} onClick={() => setOpen(true)}>
-      {t('workspaceBatchReclaim', { count: String(reclaimable.length), size: formatBytes(totalBytes) })}
+      {t('workspaceBatchReclaim', { count: String(selected.length), size: formatBytes(selectedBytes) })}
     </Button>
     <Modal open={open} onClose={() => setOpen(false)} title={t('workspaceBatchReclaimTitle')} closeLabel={t('close')}
       description={t('workspaceBatchScopeLabel')}
