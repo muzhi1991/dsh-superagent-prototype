@@ -3,7 +3,7 @@
 import { act } from 'react'
 import { expect, it } from 'vitest'
 import { en, zh } from '../src/client/locales.ts'
-import { usePanel, mount, remount, all, find, tab, click, type, text, field, at } from './fixtures/panel.tsx'
+import { usePanel, mount, remount, settle, all, find, tab, click, type, text, field, at } from './fixtures/panel.tsx'
 import { MEMBER, server, ticketSummary, threadSummary } from './fixtures/panel-server.ts'
 
 usePanel()
@@ -362,18 +362,19 @@ it('lazy-loads workspace inventory on Execution and lets an operator refresh, re
     method: 'POST',
     body: { ticketIds: ['t0'] },
   })
-  // Selecting `全部可回收` updates outer button to `(2 个 · 3.0 KB)` and sends BOTH `t0` and `t-recent`!
+  // Selecting `全部可回收` updates outer button to `(2 个 · 3.0 KB)` and serially sends `t0` then `t-recent`!
   server.workspaces.items[0]!.state = 'present'
   server.workspaces.items[0]!.actions.reclaim = true
   server.workspaces.items[0]!.generation = 2
   await click(zh.workspaceRefresh)
   await click(zh.workspaceBatchReclaim.replace('{count}', '1').replace('{size}', '2.0 KB'))
   await click(zh['workspaceBatchScope.all'])
+  const beforeAll = server.requests.filter(request => request.path === 'workspaces/reclaim-batch').length
   await click(zh.confirm)
-  expect(server.requests.filter(request => request.path === 'workspaces/reclaim-batch').at(-1)).toMatchObject({
-    method: 'POST',
-    body: { ticketIds: ['t0', 't-recent'] },
-  })
+  expect(server.requests.filter(request => request.path === 'workspaces/reclaim-batch').slice(beforeAll)).toEqual([
+    { path: 'workspaces/reclaim-batch', method: 'POST', body: { ticketIds: ['t0'] } },
+    { path: 'workspaces/reclaim-batch', method: 'POST', body: { ticketIds: ['t-recent'] } },
+  ])
 
   // Reset mock item back to present so single-ticket reclaim + snapshot delete assertions run cleanly.
   server.workspaces.items[0]!.state = 'present'
@@ -429,5 +430,128 @@ it('lazy-loads workspace inventory on Execution and lets an operator refresh, re
     worktreeRetentionDays: 14,
   })
   sessionStorage.removeItem('dsh-superagent/draft/master/executor')
+  sessionStorage.removeItem('dsh-superagent:workspaces-open')
+})
+
+it('shows live per-item progress during batch reclaim and lets an operator stop remaining worktrees', async () => {
+  const nowMs = Date.now()
+  const tenDaysAgo = new Date(nowMs - 10 * 24 * 60 * 60 * 1000).toISOString()
+  const fiveDaysAgo = new Date(nowMs - 5 * 24 * 60 * 60 * 1000).toISOString()
+  const twoDaysAgo = new Date(nowMs - 2 * 24 * 60 * 60 * 1000).toISOString()
+  const makeItem = (ticketId: string, ticketTitle: string, updatedAt: string, directoryBytes: number) => ({
+    ticketId,
+    ticketTitle,
+    ticketOpen: false,
+    createdAt: '2026-09-20T00:00:00Z',
+    updatedAt,
+    endedOutcome: 'stopped',
+    state: 'present' as const,
+    generation: 2,
+    directory: `/w/${ticketId}`,
+    managedRepo: '/w/repo',
+    ownershipOk: true,
+    directoryExists: true,
+    directoryBytes,
+    branch: 'agent/demo',
+    detached: false,
+    stagedCount: 0,
+    unstagedCount: 0,
+    untrackedCount: 0,
+    snapshotBytes: 0,
+    snapshotUniqueCopy: false,
+    blockers: [],
+    probedAt: '2026-09-22T00:00:00Z',
+    redundantSnapshots: [],
+    actions: { reclaim: true, restore: false },
+  })
+  server.workspaces = {
+    summary: {
+      totalTickets: 3,
+      presentWorktrees: 3,
+      reclaimedWorktrees: 0,
+      totalWorktreeBytes: 4096,
+      totalSnapshots: 0,
+      totalSnapshotBytes: 0,
+      lastProbedAt: '2026-09-22T00:00:00Z',
+    },
+    items: [
+      makeItem('t-recent', '近期工单', twoDaysAgo, 1024),
+      makeItem('t-mid', '中间工单', fiveDaysAgo, 1024),
+      makeItem('t0', '旧工单', tenDaysAgo, 2048),
+    ],
+  }
+
+  let releaseFirst!: () => void
+  let releaseSecond!: () => void
+  const firstInFlight = new Promise<void>(resolve => { releaseFirst = resolve })
+  const secondInFlight = new Promise<void>(resolve => { releaseSecond = resolve })
+  server.reclaimingBatch = async ids => {
+    if (ids[0] === 't0') await firstInFlight
+    else if (ids[0] === 't-mid') await secondInFlight
+  }
+
+  sessionStorage.removeItem('dsh-superagent:workspaces-open')
+  await mount()
+  await click(zh['tab.execution'])
+  await click(zh.workspaceStorage)
+  await click(zh.workspaceBatchReclaim.replace('{count}', '1').replace('{size}', '2.0 KB'))
+  await click(zh['workspaceBatchScope.all'])
+
+  // Trigger batch reclaim without awaiting settle so we can inspect the in-flight progress modal.
+  await act(async () => { find(zh.confirm).click() })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+
+  const dialog = document.querySelector('[role="dialog"]')!
+  const bar = dialog.querySelector('[role="progressbar"]')!
+  expect(bar.getAttribute('aria-valuemin')).toBe('0')
+  expect(bar.getAttribute('aria-valuemax')).toBe('3')
+  expect(bar.getAttribute('aria-valuenow')).toBe('0')
+  expect(dialog.textContent).toContain(zh.workspaceBatchProgress.replace('{done}', '0').replace('{total}', '3'))
+  expect(dialog.textContent).toContain('0%')
+  // Oldest item (`t0`) runs first even though `t-recent` appeared earlier in the list.
+  expect(dialog.textContent).toContain(zh.workspaceBatchCurrent.replace('{title}', '旧工单'))
+  // Modal cannot be accidentally dismissed via close button or Escape while running.
+  expect(dialog.querySelector('.dt-modal-close')).toBeNull()
+  await act(async () => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })) })
+  expect(document.querySelector('[role="dialog"]')).not.toBeNull()
+
+  // Release `t0` -> progress advances live to 1/3 (33%) and switches current item to `t-mid`.
+  releaseFirst()
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+  expect(bar.getAttribute('aria-valuenow')).toBe('1')
+  expect(dialog.textContent).toContain(zh.workspaceBatchProgress.replace('{done}', '1').replace('{total}', '3'))
+  expect(dialog.textContent).toContain('33%')
+  expect(dialog.textContent).toContain(zh.workspaceBatchCurrent.replace('{title}', '中间工单'))
+  expect(dialog.textContent).toContain(
+    zh.workspaceBatchProgressStats
+      .replace('{reclaimed}', '1')
+      .replace('{skipped}', '0')
+      .replace('{failed}', '0')
+      .replace('{size}', '2.0 KB'),
+  )
+
+  // Request stop remaining while `t-mid` is still in flight.
+  const stopBtn = find(zh.workspaceBatchStop)
+  await act(async () => { stopBtn.click() })
+  expect(stopBtn.hasAttribute('disabled')).toBe(true)
+  expect(dialog.textContent).toContain(zh.workspaceBatchStopping.replace('{title}', '中间工单'))
+
+  // Release `t-mid`; batch stops cleanly without starting `t-recent`, closes modal, and reports stopped summary.
+  releaseSecond()
+  await settle()
+  expect(document.querySelector('[role="dialog"]')).toBeNull()
+  expect(server.requests.filter(request => request.path === 'workspaces/reclaim-batch')).toEqual([
+    { path: 'workspaces/reclaim-batch', method: 'POST', body: { ticketIds: ['t0'] } },
+    { path: 'workspaces/reclaim-batch', method: 'POST', body: { ticketIds: ['t-mid'] } },
+  ])
+  expect(document.querySelector('[role="status"]')?.textContent).toBe(
+    zh.workspaceBatchStoppedDone
+      .replace('{done}', '2')
+      .replace('{total}', '3')
+      .replace('{reclaimed}', '2')
+      .replace('{size}', '3.0 KB')
+      .replace('{skipped}', '0')
+      .replace('{failed}', '0'),
+  )
   sessionStorage.removeItem('dsh-superagent:workspaces-open')
 })

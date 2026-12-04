@@ -180,20 +180,22 @@ function trapTab(event: globalThis.KeyboardEvent, dialog: HTMLElement) {
   }
 }
 /** Accessible modal dialog with focus trapping, Escape/backdrop dismissal, and focus restoration. */
-export function Modal({ open, onClose, title, closeLabel, description, footer, className, children }: {
+export function Modal({ open, onClose, title, closeLabel, description, footer, className, dismissible = true, children }: {
   open: boolean; onClose: () => void; title: string; closeLabel: string; description?: string; footer?: ReactNode; className?: string
-  children?: ReactNode
+  dismissible?: boolean; children?: ReactNode
 }) {
   const dialog = useRef<HTMLDivElement>(null)
   // Keep `onClose` in a ref so parent re-renders (e.g., background polls) do not re-run the effect and reset focus.
   const close = useRef(onClose)
   close.current = onClose
+  const canDismiss = useRef(dismissible)
+  canDismiss.current = dismissible
   useEffect(() => {
     if (!open) return
     const opener = document.activeElement instanceof HTMLElement ? document.activeElement : undefined
     dialog.current?.focus()
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (event.key === 'Escape') close.current()
+      if (event.key === 'Escape') { if (canDismiss.current) close.current() }
       else if (event.key === 'Tab' && dialog.current) trapTab(event, dialog.current)
     }
     document.addEventListener('keydown', onKeyDown)
@@ -201,11 +203,11 @@ export function Modal({ open, onClose, title, closeLabel, description, footer, c
   }, [open])
   if (!open) return null
   return createPortal(<div className="dt-modal-root" role="presentation">
-    <div className="dt-modal-mask" aria-hidden="true" onClick={onClose} />
+    <div className="dt-modal-mask" aria-hidden="true" onClick={dismissible ? onClose : undefined} />
     <div ref={dialog} className={cx('dt-modal', className)} role="dialog" aria-modal="true" aria-label={title} tabIndex={-1}>
       <div className="dt-modal-header">
         <h2>{title}</h2>
-        <button type="button" className="dt-modal-close" aria-label={closeLabel} onClick={onClose}><Icon name="close" size={14} /></button>
+        {dismissible && <button type="button" className="dt-modal-close" aria-label={closeLabel} onClick={onClose}><Icon name="close" size={14} /></button>}
       </div>
       {description && <p className="dt-modal-description">{description}</p>}
       {children !== undefined && <div className="dt-modal-body">{children}</div>}

@@ -98,6 +98,7 @@ export interface PanelServer {
   misuse: string[]
   queued: Set<string>
   searching?: (query: string) => Promise<void>
+  reclaimingBatch?: (ticketIds: string[]) => Promise<void>
   setup: SetupView
   health: Record<string, Health>
   /** When true, all API requests return an empty 404 to simulate the host plugin being stopped. */
@@ -342,7 +343,9 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   } },
   'GET workspaces': { answer: () => server.workspaces },
   'POST workspaces/refresh': { query: ['ticketId'], answer: () => server.workspaces },
-  'POST workspaces/reclaim-batch': { body: true, answer: ({ body }) => {
+  'POST workspaces/reclaim-batch': { body: true, answer: async ({ body }) => {
+    const ticketIds = Array.isArray(body?.ticketIds) ? body.ticketIds : []
+    await server.reclaimingBatch?.(ticketIds)
     const ids = Array.isArray(body?.ticketIds) ? new Set<string>(body.ticketIds) : undefined
     const reclaimed: string[] = []
     let freedBytes = 0

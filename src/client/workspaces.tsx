@@ -1,7 +1,7 @@
 /** Managed Ticket worktree inventory and single-ticket manual dehydrate/restore controls. */
-import { useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { usePoll, type WorkspaceItemView, type WorkspacesView } from './api.ts'
-import { Button, DisclosureRow, Dot, Icon, Modal, Pill, Tag, type TagTone } from './controls.tsx'
+import { Button, DisclosureRow, Dot, Icon, Modal, Pill, StateDot, Tag, type TagTone } from './controls.tsx'
 import { useAction, usePanel } from './provider.tsx'
 import { errorText, when } from './text.ts'
 import { ConfirmButton, Hint, KeyValues, LoadState, When } from './widgets.tsx'
@@ -137,10 +137,28 @@ type BatchScope = '30' | '14' | '7' | '3' | 'all'
 const BATCH_SCOPES: readonly BatchScope[] = ['30', '14', '7', '3', 'all']
 const DAY_MS = 24 * 60 * 60 * 1000
 
+interface BatchProgress {
+  done: number
+  total: number
+  currentTitle: string
+  reclaimed: number
+  skipped: number
+  failed: number
+  freedBytes: number
+  stopping: boolean
+}
+
 function BatchReclaimControl({ reclaimable, onDone }: { reclaimable: WorkspaceItemView[]; onDone: () => Promise<void> }) {
   const { t, call, notify } = usePanel()
   const [open, setOpen] = useState(false)
   const [scope, setScope] = useState<BatchScope>('7')
+  const [progress, setProgress] = useState<BatchProgress | null>(null)
+  const stopRef = useRef(false)
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
   const nowMs = Date.now()
   const selected = scope === 'all'
     ? reclaimable
@@ -151,16 +169,84 @@ function BatchReclaimControl({ reclaimable, onDone }: { reclaimable: WorkspaceIt
   const selectedBytes = selected.reduce((sum, item) => sum + item.directoryBytes, 0)
   const kept = reclaimable.length - selected.length
   const runBatch = useAction(async () => {
-    if (!selected.length) return
-    const res = await call('POST workspaces/reclaim-batch', { body: { ticketIds: selected.map(item => item.ticketId) } })
-    await onDone()
-    notify(t('workspaceBatchReclaimDone', {
-      reclaimed: String(res.reclaimed.length),
-      size: formatBytes(res.freedBytes),
-      skipped: String(res.skipped.length),
-      failed: String(res.failed.length),
-    }))
+    const queue = [...selected].sort((a, b) =>
+      (Date.parse(a.updatedAt ?? a.endedAt ?? a.createdAt ?? '') || 0)
+      - (Date.parse(b.updatedAt ?? b.endedAt ?? b.createdAt ?? '') || 0))
+    if (!queue.length) return
+    stopRef.current = false
+    let reclaimed = 0, skipped = 0, failed = 0, freedBytes = 0, done = 0
+    let stopped = false
+    let abortError: string | undefined
+    try {
+      for (const target of queue) {
+        if (stopRef.current || !mountedRef.current) {
+          stopped = true
+          break
+        }
+        setProgress({
+          done,
+          total: queue.length,
+          currentTitle: target.ticketTitle,
+          reclaimed,
+          skipped,
+          failed,
+          freedBytes,
+          stopping: stopRef.current,
+        })
+        try {
+          const res = await call('POST workspaces/reclaim-batch', { body: { ticketIds: [target.ticketId] } })
+          reclaimed += res.reclaimed.length
+          skipped += res.skipped.length
+          failed += res.failed.length
+          freedBytes += res.freedBytes
+        } catch (failure) {
+          if ((failure as { status?: number })?.status === 409) {
+            if (done === 0) throw failure
+            stopped = true
+            abortError = errorText(failure)
+            break
+          }
+          failed += 1
+        }
+        done += 1
+        if (mountedRef.current) {
+          setProgress({
+            done,
+            total: queue.length,
+            currentTitle: target.ticketTitle,
+            reclaimed,
+            skipped,
+            failed,
+            freedBytes,
+            stopping: stopRef.current,
+          })
+          await onDone().catch(() => {})
+        }
+      }
+      const summaryText = stopped
+        ? t('workspaceBatchStoppedDone', {
+            done: String(done),
+            total: String(queue.length),
+            reclaimed: String(reclaimed),
+            size: formatBytes(freedBytes),
+            skipped: String(skipped),
+            failed: String(failed),
+          })
+        : t('workspaceBatchReclaimDone', {
+            reclaimed: String(reclaimed),
+            size: formatBytes(freedBytes),
+            skipped: String(skipped),
+            failed: String(failed),
+          })
+      notify(abortError ? `${abortError} · ${summaryText}` : summaryText)
+    } finally {
+      if (mountedRef.current) {
+        setProgress(null)
+        setOpen(false)
+      }
+    }
   })
+  if (reclaimable.length === 0 && !open && !progress) return null
   const preview = scope === 'all'
     ? t('workspaceBatchReclaimConfirm', { count: String(selected.length), size: formatBytes(selectedBytes) })
     : selected.length > 0
@@ -171,24 +257,55 @@ function BatchReclaimControl({ reclaimable, onDone }: { reclaimable: WorkspaceIt
           kept: String(kept),
         })
       : t('workspaceBatchReclaimEmptyRange', { days: scope, kept: String(kept) })
+  const pct = progress && progress.total > 0 ? Math.round((progress.done / progress.total) * 100) : 0
+  const requestStop = () => {
+    stopRef.current = true
+    setProgress(prev => prev ? { ...prev, stopping: true } : prev)
+  }
   return <>
-    <Button variant="outline" size="sm" icon={<Icon name="trash" size={14} />} onClick={() => setOpen(true)}>
+    {reclaimable.length > 0 && <Button variant="outline" size="sm" icon={<Icon name="trash" size={14} />} onClick={() => setOpen(true)}>
       {t('workspaceBatchReclaim', { count: String(selected.length), size: formatBytes(selectedBytes) })}
-    </Button>
-    <Modal open={open} onClose={() => setOpen(false)} title={t('workspaceBatchReclaimTitle')} closeLabel={t('close')}
-      description={t('workspaceBatchScopeLabel')}
-      footer={<>
-        <Button variant="ghost" onClick={() => setOpen(false)}>{t('cancel')}</Button>
-        <Button variant="primary" disabled={runBatch.busy || selected.length === 0}
-          onClick={() => { void runBatch.run().then(done => { if (done) setOpen(false) }) }}>{t('confirm')}</Button>
-      </>}>
-      <div className="dt-disclosure-body">
-        <div className="dt-filters">
-          {BATCH_SCOPES.map(option => <Pill key={option} active={scope === option}
-            onClick={() => setScope(option)}>{t(`workspaceBatchScope.${option}`)}</Pill>)}
-        </div>
-        <Hint>{preview}</Hint>
-      </div>
+    </Button>}
+    <Modal open={open || progress !== null} dismissible={!progress} onClose={() => { if (!progress) setOpen(false) }}
+      title={t('workspaceBatchReclaimTitle')} closeLabel={t('close')}
+      description={progress ? undefined : t('workspaceBatchScopeLabel')}
+      footer={progress
+        ? <Button variant="outline" disabled={progress.stopping} onClick={requestStop}>{t('workspaceBatchStop')}</Button>
+        : <>
+            <Button variant="ghost" onClick={() => setOpen(false)}>{t('cancel')}</Button>
+            <Button variant="primary" disabled={runBatch.busy || selected.length === 0}
+              onClick={() => { void runBatch.run() }}>{t('confirm')}</Button>
+          </>}>
+      {progress
+        ? <div className="dt-progress-box">
+            <div className="dt-progress-head">
+              <span className="dt-progress-label">
+                <StateDot state="ongoing" />
+                <span>{t('workspaceBatchProgress', { done: String(progress.done), total: String(progress.total) })}</span>
+              </span>
+              <span>{pct}%</span>
+            </div>
+            <div className="dt-progress" role="progressbar" aria-valuemin={0} aria-valuemax={progress.total} aria-valuenow={progress.done}
+              aria-label={t('workspaceBatchReclaimTitle')}>
+              <div className="dt-progress-bar" style={{ width: `${pct}%` }} />
+            </div>
+            <p className="dt-progress-current" title={progress.currentTitle}>
+              {t(progress.stopping ? 'workspaceBatchStopping' : 'workspaceBatchCurrent', { title: progress.currentTitle })}
+            </p>
+            <Hint>{t('workspaceBatchProgressStats', {
+              reclaimed: String(progress.reclaimed),
+              skipped: String(progress.skipped),
+              failed: String(progress.failed),
+              size: formatBytes(progress.freedBytes),
+            })}</Hint>
+          </div>
+        : <div className="dt-disclosure-body">
+            <div className="dt-filters">
+              {BATCH_SCOPES.map(option => <Pill key={option} active={scope === option}
+                onClick={() => setScope(option)}>{t(`workspaceBatchScope.${option}`)}</Pill>)}
+            </div>
+            <Hint>{preview}</Hint>
+          </div>}
     </Modal>
   </>
 }
@@ -218,7 +335,7 @@ function WorkspacesBody() {
       <Button variant="outline" size="sm" icon={<Icon name="refresh" size={14} />} disabled={refreshing} onClick={() => { void refresh() }}>
         {refreshing ? t('workspaceRefreshing') : t('workspaceRefresh')}
       </Button>
-      {reclaimable.length > 0 && <BatchReclaimControl reclaimable={reclaimable} onDone={reload} />}
+      <BatchReclaimControl reclaimable={reclaimable} onDone={reload} />
     </div>
     {summary && !summary.lastProbedAt && <Hint>{t('workspaceUnprobed')}</Hint>}
     <LoadState error={error} loading={!data} />
