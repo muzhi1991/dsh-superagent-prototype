@@ -4,6 +4,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { freezeMessage, MessageId, type ContextFormed, type UserMessage } from '@deepseek-ai/dsh-llm'
 import type { Session } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-persistence'
+import { Later } from './effects.ts'
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
@@ -74,7 +75,10 @@ export class AgentDelivery {
     const pending = [...agent.inbox.nextTurn, ...agent.inbox.nextStep].some(message => deliveryId(message) === id)
     // A restored idle inbox does not drive a turn. Move only this unread message back
     // through steer, preserving its id. A read message must never be woken again.
-    if (!seen.ids.has(id) && (!pending || (mode === 'restore-steer' && agent.status === 'idle'))) {
+    // DSH claims input before asynchronously preparing user/message. While the router runs,
+    // absence from both history and inbox is insufficient evidence to replay it.
+    if (mode === 'restore-steer' && !seen.ids.has(id) && agent.status !== 'idle') throw new Later('Waiting for the router before replay')
+    if (!seen.ids.has(id) && (!pending || mode === 'restore-steer')) {
       if (pending) agent.inbox.remove(id)
       const source = typeof mode === 'object' ? { kind: 'dsh-superagent' as const, form: 'notice' as const, summary: mode.inject }
         : { kind: 'dsh-superagent' as const, form: 'relay' as const }

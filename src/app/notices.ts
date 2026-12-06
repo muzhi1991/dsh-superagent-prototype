@@ -104,12 +104,15 @@ export function followupRelay(message: { trigger_id: string },
   return { id: `followup:${message.trigger_id}`, text: JSON.stringify({ kind: 'follow_up', ...message, delivered_to: tickets,
     note: FOLLOWUP_NOTE }) }
 }
+/** Inline preview of a report whose full summary can be read by resource ID. */
+export function relaySummary(text: string) {
+  return text.length > 600 ? { summary: text.slice(0, 600), chars: text.length } : { summary: text }
+}
 /** Formats a worker report relay for the main Session (truncating summaries over 600 characters behind `ticket/<id>/result`); `replyTo` names the human question trigger it answers. */
 export function resultRelay(ticket: Ticket, state: string, text: string, replyTo?: string): Relay {
   const id = replyTo ? answerId(ticket.id, replyTo) : key('worker-result', ticket.id, ticket.updatedAt, text)
-  const summary = text.length > 600 ? { summary: text.slice(0, 600), chars: text.length } : { summary: text }
   const report = { kind: 'worker_report', ticket: brief(ticket), trigger_id: ticket.origin.triggerId, state, ...replyTo ? { answer_to: replyTo } : {},
-    ...summary, ...(replyTo ? { next_action: 'Call orchestrator_reply with purpose=answer, ticket_id=ticket.ticket_id and trigger_id=answer_to.',
+    ...relaySummary(text), ...(replyTo ? { next_action: 'Call orchestrator_reply with purpose=answer, ticket_id=ticket.ticket_id and trigger_id=answer_to.',
       read: `ticket/${ticket.id}/answer/${answerId(ticket.id, replyTo)}` } : { read: `ticket/${ticket.id}/result` }) }
   return { id: `report:${id}`, text: JSON.stringify(report) }
 }

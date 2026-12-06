@@ -1,6 +1,7 @@
 /** Concurrent runtime behavior across overlapping triggers, deliveries, and worker launches. */
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { latestAssignment, waitsForPerson, type Ticket, type Trigger } from '../src/core/index.ts'
+import { answerId, latestAssignment, waitsForPerson, type Ticket, type Trigger } from '../src/core/index.ts'
 import { KV } from '../src/kv.ts'
 import { Later } from '../src/app/effects.ts'
 import { reportRelay } from '../src/app/notices.ts'
@@ -63,6 +64,7 @@ it.each([false, true])('recovers an ended ticket’s unanswered follow-up after 
     await tick()
     expect(reminders()).toHaveLength(0)
     history.push({ type: 'turn/end', data: {} })
+    h.agents.get(master)!.status = 'idle'
     await tick()
     expect(reminders()).toHaveLength(1)
     const reminder = reminders()[0]!
@@ -86,7 +88,7 @@ it.each([false, true])('recovers an ended ticket’s unanswered follow-up after 
   } finally { vi.useRealTimers() }
 })
 
-it.each(['discarded', 'parked', 'rewound'] as const)('reconciles a %s answer relay against the restored router log', async scenario => {
+async function recoverAnswer(options: { queued?: boolean; legacy?: boolean; rewound?: boolean } = {}) {
   const one = await h.acceptedTicket(feishu('1', '@bot 检查登记册'))
   const master = h.runtime.masterId
   await h.runTool(one.sessionId, 'orchestrator_report', { state: 'ready', summary: '已核对。', reply_to_trigger_id: one.trigger.id })
@@ -95,38 +97,93 @@ it.each(['discarded', 'parked', 'rewound'] as const)('reconciles a %s answer rel
     .find(msg => msg.content.some(block => block.type === 'text' && block.text.includes('"answer_to"')))!
   const [name] = h.runtime.store.keys(KV.answerHandoff)
   const handoff = h.runtime.store.get(name!)!
-  if (scenario === 'discarded') h.runtime.store.set(name!, { ...handoff, relayText: undefined }) // pre-upgrade record
-  // Only two events survived in the restored log; the old live cursor was farther ahead.
-  if (scenario === 'rewound') h.runtime.store.set(name!, { ...handoff, offset: 28 })
-  const directory = h.directory
+  if (options.legacy) h.runtime.store.set(name!, { ...handoff, relayText: undefined })
+  if (options.rewound) h.runtime.store.set(name!, { ...handoff, offset: 28 })
   await h.runtime.settings.pause(true, 'panel')
+  const directory = h.directory
   await h.stop(true)
-  h = await startRuntime(undefined, directory)
+  h = await startRuntime(store => {
+    if (!options.queued) return
+    // Crash after DSH accepted the steer but before the effect row was deleted. Delay its retry until the test releases it.
+    store.db.prepare("INSERT INTO effect(kind, key, value, seq, due, since) VALUES('relay', ?, ?, 0, ?, ?)")
+      .run(handoff.relayId, JSON.stringify({ text: handoff.relayText, answerId: answerId(one.ticket.id, one.trigger.id) }), Date.now() + 5000, new Date().toISOString())
+  }, directory)
   const agent = h.agents.get(master)!
-  const history = scenario === 'rewound' ? [{ type: 'user/message', data: message }, { type: 'turn/end', data: {} }] : []
-  if (scenario === 'parked') agent.inbox.nextStep.push(message)
+  const history: { type: string; data: unknown }[] = []
   vi.mocked(h.ctx.sessionPersistence.open).mockResolvedValue({
     read: async (offset: number, limit: number) => ({ events: history.slice(offset, offset + limit) }),
     [Symbol.asyncDispose]: async () => {},
   } as never)
+  const tick = async () => {
+    vi.setSystemTime(Date.now() + 6000)
+    await h.runtime.pump()
+    await h.runtime.idle()
+  }
+  return { one, master, agent, message, history, name, tick,
+    replays: () => agent.steer.mock.calls.filter(([msg]) => msg.id === message.id),
+    reminders: () => h.relays(master).filter(card => card.kind === 'answer_reminder') }
+}
+
+it.each(['discarded', 'parked', 'rewound'] as const)('reconciles a %s answer relay against the restored router log', async scenario => {
+  const { one, master, agent, message, history, name, tick, replays, reminders } =
+    await recoverAnswer({ legacy: scenario === 'discarded', rewound: scenario === 'rewound' })
+  if (scenario === 'rewound') history.push({ type: 'user/message', data: message }, { type: 'turn/end', data: {} })
+  if (scenario === 'parked') agent.inbox.nextStep.push(message)
   vi.useFakeTimers({ toFake: ['Date'] })
   try {
-    vi.setSystemTime(Date.now() + 6000)
     await h.runtime.settings.pause(false, 'panel')
-    await h.runtime.idle()
-    const replayed = agent.steer.mock.calls.filter(([msg]) => msg.id === message.id)
-    const reminders = h.relays(master).filter(card => card.kind === 'answer_reminder')
+    await tick()
     if (scenario === 'rewound') {
-      expect(replayed).toHaveLength(0)
-      expect(reminders).toHaveLength(1)
+      expect(replays()).toHaveLength(0)
+      expect(reminders()).toHaveLength(1)
     } else {
-      expect(replayed).toHaveLength(1)
+      expect(replays()).toHaveLength(1)
       expect(agent.inbox.nextStep.filter(msg => msg.id === message.id)).toHaveLength(1)
       expect(agent.status).toBe('running')
-      expect(reminders).toHaveLength(0)
+      expect(reminders()).toHaveLength(0)
     }
     await h.runTool(master, 'orchestrator_reply', { ticket_id: one.ticket.id, trigger_id: one.trigger.id, purpose: 'answer', text: '已核对。' })
     expect(h.runtime.store.get(name!)).toBeUndefined()
+  } finally { vi.useRealTimers() }
+})
+
+it.each([false, true])('waits for a claimed answer to reach history before replay (surviving relay row: %s)', async queued => {
+  const { agent, message, history, tick, replays, reminders } = await recoverAnswer({ queued })
+  // Another input woke DSH, whose pre-step removed the answer before awaiting request preparation.
+  agent.status = 'running'
+  vi.useFakeTimers({ toFake: ['Date'] })
+  try {
+    await h.runtime.settings.pause(false, 'panel')
+    await tick()
+    expect(replays()).toHaveLength(0)
+    history.push({ type: 'user/message', data: message }, { type: 'turn/end', data: {} })
+    h.ctx.emit('session/event', h.ctx.agents.get(SessionId(agent.id))!.session, { type: 'user/message', data: message } as never)
+    agent.status = 'idle'
+    await tick()
+    expect(replays()).toHaveLength(0)
+    expect(reminders()).toHaveLength(1)
+  } finally { vi.useRealTimers() }
+})
+
+it('retries an unread restored answer if its first pre-step failed after claiming it', async () => {
+  const { agent, message, history, tick, replays, reminders } = await recoverAnswer()
+  // The first wake claims the message, but fails before appending user/message.
+  agent.steer.mockImplementationOnce(() => { agent.status = 'running' })
+  vi.useFakeTimers({ toFake: ['Date'] })
+  try {
+    await h.runtime.settings.pause(false, 'panel')
+    await tick()
+    expect(replays()).toHaveLength(1)
+    agent.status = 'idle'
+    history.push({ type: 'turn/end', data: {} })
+    await tick()
+    expect(replays()).toHaveLength(2)
+    expect(reminders()).toHaveLength(0)
+    history.push({ type: 'user/message', data: message }, { type: 'turn/end', data: {} })
+    agent.status = 'idle'
+    await tick()
+    expect(replays()).toHaveLength(2)
+    expect(reminders()).toHaveLength(1)
   } finally { vi.useRealTimers() }
 })
 

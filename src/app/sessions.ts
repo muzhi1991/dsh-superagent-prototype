@@ -11,6 +11,7 @@ import { mandateInstructions, ticketOfSession } from '../executor/dsh.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { AgentDelivery, messageId } from './delivery.ts'
 import { Later, type Effects } from './effects.ts'
+import { relaySummary } from './notices.ts'
 import type { Variable } from './execution-environment.ts'
 import { RetryHealth } from './retry-health.ts'
 import { initializeRoleModel } from './role-models.ts'
@@ -24,7 +25,7 @@ function answerInstruction(kind: 'answer_delivery' | 'answer_reminder', id: stri
   ticketId: string; triggerId: string; summary: string
 }): string {
   return JSON.stringify({ kind, ticket_id: handoff.ticketId, answer_to: handoff.triggerId,
-    summary: handoff.summary.slice(0, 600), read: `ticket/${handoff.ticketId}/answer/${id}`,
+    ...relaySummary(handoff.summary), read: `ticket/${handoff.ticketId}/answer/${id}`,
     next_action: 'Call orchestrator_reply with purpose=answer, this ticket_id and trigger_id=answer_to.' })
 }
 
@@ -114,10 +115,17 @@ export class Sessions {
     this.agentDelivery = new AgentDelivery(host.context)
     // Deliver relays and notices to the main Session in the order they were queued.
     host.effects.handle('relay', async ({ text, answerId }, requestId) => {
-      if (answerId && !host.store.get(KV.answerHandoff(answerId))) return
-      await this.prompt(host.masterId, requestId, text, 'steer')
+      if (!answerId) return this.prompt(host.masterId, requestId, text, 'steer')
+      const name = KV.answerHandoff(answerId)
+      const handoff = host.store.get(name)
+      if (handoff?.relayId !== requestId || handoff.consumed || handoff.stage === 'missed') return
+      await this.prompt(host.masterId, requestId, text, handoff.restoring ? 'restore-steer' : 'steer', () => {
+        const current = host.store.get(name)
+        if (current?.relayId !== requestId || current.consumed || current.stage === 'missed') throw new Later('Answer already handled')
+        if (handoff.restoring && host.store.settings().paused) throw new Later('Router is paused')
+      })
     }, { ordered: true })
-    host.effects.handle('answerCheck', ({ restore }, id) => this.checkAnswer(id, restore),
+    host.effects.handle('answerCheck', (_, id) => this.checkAnswer(id),
       { limit: () => host.store.settings().paused ? 0 : 1, retry: [5000, 60000] })
     host.effects.handle('notice', ({ value, summary }, name) => this.inject(name, value, summary), { ordered: true })
   }
@@ -176,7 +184,7 @@ export class Sessions {
     return !('error' in result) && await this.agentDelivery.holds(result.agent, key(requestId))
   }
   /** Deliver a message once per request id: to the next turn, the current one, or `inject`ed with its label without waking the agent. */
-  async prompt(sessionId: string, requestId: string, text: string, mode: 'queue' | 'steer' | { inject: string }, authorize?: () => void,
+  async prompt(sessionId: string, requestId: string, text: string, mode: 'queue' | 'steer' | 'restore-steer' | { inject: string }, authorize?: () => void,
     accepted?: () => void): Promise<void> {
     const result = await this.ctx.sessionController.resolveAgent(sessionId as SessionId)
     if ('error' in result) throw result.error
@@ -202,11 +210,13 @@ export class Sessions {
     store.atomic(() => {
       for (const name of store.keys(KV.answerHandoff)) {
         const item = store.get(name)
-        if (item && item.stage !== 'missed') effects.enqueue('answerCheck', answerId(item.ticketId, item.triggerId), { restore: true })
+        if (!item || item.stage === 'missed') continue
+        store.set(name, { ...item, offset: 0, consumed: false, restoring: true })
+        effects.enqueue('answerCheck', answerId(item.ticketId, item.triggerId), {})
       }
     })
   }
-  private async checkAnswer(id: string, restore = false): Promise<void> {
+  private async checkAnswer(id: string): Promise<void> {
     const { store, masterId, effects } = this.host
     const name = KV.answerHandoff(id), handoff = store.get(name)
     if (!handoff || handoff.stage === 'missed') return
@@ -214,9 +224,8 @@ export class Sessions {
     const message = this.promptedId(handoff.relayId)
     // A steer may sit in the inbox through an unrelated turn. Only a turn ending after
     // the actual user/message counts, including when restoring the master's session.
-    let offset = restore ? 0 : handoff.offset
-    let consumed = !restore && handoff.consumed
-    if (!restore && agent?.session.seq === offset) throw new Later('Waiting for the router turn')
+    let { offset, consumed } = handoff
+    if (!handoff.restoring && agent?.session.seq === offset) throw new Later('Waiting for the router turn')
     await this.ctx.sessionPersistence.flush()
     await using history = await this.ctx.sessionPersistence.open(masterId as SessionId, 'read')
     let ended = false
@@ -234,23 +243,13 @@ export class Sessions {
     if (!store.get(name)) return
     if (this.host.closing()) throw new Later('Host is stopping')
     if (store.settings().paused) throw new Later('Router is paused')
-    if (restore && consumed && agent?.status === 'idle' && offset === agent.session.seq) ended = true
-    if (!ended && restore) {
-      if (!consumed) {
-        if (!agent || effects.pending('relay', handoff.relayId)) throw new Later('Waiting for the original router relay')
-        // Older hosts saved the snapshot but not the exact relay text.
-        const text = handoff.relayText ?? answerInstruction('answer_delivery', id, handoff)
-        await this.agentDelivery.send(agent, key(handoff.relayId), text, 'restore-steer', this.host.lifetime, () => {
-          if (!store.get(name) || store.settings().paused) throw new Later('Answer no longer pending or router paused')
-        })
-      }
-      if (store.get(name)) store.atomic(() => {
-        store.set(name, { ...handoff, offset, consumed })
-        effects.enqueue('answerCheck', id, {})
-      })
-      return
-    }
+    if (handoff.restoring && consumed && agent?.status === 'idle' && offset === agent.session.seq) ended = true
     if (!ended) {
+      if (handoff.restoring && !consumed && agent?.status === 'idle' && !effects.pending('relay', handoff.relayId)) {
+        // Keep checking until DSH records user/message. A pre-step can fail after claiming the relay.
+        const kind = handoff.stage === 'reminded' ? 'answer_reminder' : 'answer_delivery'
+        effects.enqueue('relay', handoff.relayId, { answerId: id, text: handoff.relayText ?? answerInstruction(kind, id, handoff) })
+      }
       if (offset !== handoff.offset) store.set(name, { ...handoff, offset, consumed })
       throw new Later('Waiting for the router to finish the answer turn')
     }
