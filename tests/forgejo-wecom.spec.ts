@@ -31,7 +31,7 @@ describe('Forgejo boundaries', () => {
       expect(await pullChecks(commands, 'abc')).toEqual({ head: 'abc', checks: [], statuses: [] })
     } finally { await rm(dir, { recursive: true, force: true }) }
   })
-  it.each([50, 52])('reads all %i single-issue comments in one request, including for an incremental poll', async count => {
+  it.each([50, 52])('reads all %i comments per issue or review in one request, preserving the incremental issue filter', async count => {
     const dir = await mkdtemp(join(tmpdir(), 'forge-comments-')), file = join(dir, 'credentials.json')
     try {
       await writeFile(file, JSON.stringify({ url: 'https://forge.example', login: 'bot', token: 'x'.repeat(40) }), { mode: 0o600 })
@@ -42,9 +42,11 @@ describe('Forgejo boundaries', () => {
       const since = '2026-12-06T00:00:00Z'
       expect(await forgejoRequest(deployment, 'issues/255/comments', ['--paginate'])).toEqual(comments)
       expect(await forgejoRequest(deployment, `issues/255/comments?since=${since}`, ['--paginate', '--slurp'])).toEqual([comments])
+      expect(await forgejoRequest(deployment, 'pulls/255/reviews/7/comments', ['--paginate', '--slurp'])).toEqual([comments])
       expect(fetch.mock.calls).toEqual([
         ['https://forge.example/api/v1/repos/a/b/issues/255/comments', expect.anything()],
         [`https://forge.example/api/v1/repos/a/b/issues/255/comments?since=${since}`, expect.anything()],
+        ['https://forge.example/api/v1/repos/a/b/pulls/255/reviews/7/comments', expect.anything()],
       ])
     } finally { await rm(dir, { recursive: true, force: true }) }
   })

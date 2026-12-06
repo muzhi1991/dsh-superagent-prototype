@@ -64,8 +64,9 @@ export async function forgejoRequest(deployment: Deployment, path: string, flags
     else if (!['--paginate', '--slurp'].includes(flag)) throw new Error(`Unsupported Forgejo option: ${flag}`)
   }
   const pages: unknown[] = []; const paginate = flags.includes('--paginate')
-  // Forgejo returns the complete comment list for one issue. Only the repository-wide comment list takes page/limit.
-  const paged = paginate && !/^\/issues\/\d+\/comments$/.test(uri.pathname)
+  // These two endpoints return every comment at once. Repository comments and the review list are paged.
+  const allComments = /^\/(?:issues\/\d+|pulls\/\d+\/reviews\/\d+)\/comments$/.test(uri.pathname)
+  const paged = paginate && !allComments
   if (paged) uri.searchParams.set('limit', '50')
   let page = Number(uri.searchParams.get('page') ?? 1)
   for (;;) {

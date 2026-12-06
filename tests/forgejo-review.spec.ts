@@ -21,13 +21,14 @@ async function withApi(handler: (url: URL) => unknown, run: (commands: Commands)
     await run(new Commands(() => ({ repository: 'a/b', forgejo: { credentialsFile: file } } as Deployment), {}, new AbortController().signal))
   } finally { await rm(dir, { recursive: true, force: true }) }
 }
-it('reads every reply across pages, keeps separate reviews and old/new sides apart, and exposes the same context to assessments', async () => {
+it('reads every reply across review pages, keeps separate reviews and old/new sides apart, and exposes the same context to assessments', async () => {
   const replies = Array.from({ length: 51 }, (_, i) => comment(i + 1))
   await withApi(url => {
-    if (url.pathname.endsWith('/reviews')) return [{ id: 10 }, { id: 11 }]
-    if (url.pathname.endsWith('/10/comments')) return url.searchParams.get('page') === '2'
-      ? [replies[50], comment(60, 10, { position: 0, original_position: 3 }), comment(61, 10, { path: 'b.ts' })] : replies.slice(0, 50)
-    return [comment(70, 11)]
+    if (url.pathname.endsWith('/reviews')) return url.searchParams.get('page') === '2'
+      ? [{ id: 11 }] : [{ id: 10 }, ...Array.from({ length: 49 }, (_, i) => ({ id: 100 + i }))]
+    if (url.pathname.endsWith('/10/comments')) return [...replies, comment(60, 10, { position: 0, original_position: 3 }), comment(61, 10, { path: 'b.ts' })]
+    if (url.pathname.endsWith('/11/comments')) return [comment(70, 11)]
+    return []
   }, async commands => {
     const result = await readGithub(commands, 'github/pulls/1/thread/51') as { messages: { id: string; reply_to?: string }[] }
     expect(result.messages).toHaveLength(51)
