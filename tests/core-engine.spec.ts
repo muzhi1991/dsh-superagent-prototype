@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { classifySender, SettingsSchema } from '../src/policy.ts'
+import { mcpTrigger } from '../src/sources/mcp-store.ts'
 import { Engine, MemoryRepositories, UserError, followupOwners, key, runningAssignment, ticketOutcome, ticketStage,
   waitsForPerson } from '../src/core/index.ts'
 import type { Assessor, Assignment, Candidate, EngineOptions, Executor, OutboundMessage, Outcome, Policy, Ticket, Trigger } from '../src/core/index.ts'
@@ -87,6 +88,57 @@ describe('intake', () => {
     expect(h.repo.threads.get('gh:pr-7')).toMatchObject({ pending: ['1'], correlated: ['gh:run-9'] })
     expect(h.repo.threads.get('gh:run-9')).toMatchObject({ pending: [], correlated: ['gh:pr-7'] })
   })
+
+  it('routes MCP requests without waking old tickets on the same conversation', () => {
+    const h = harness()
+    const send = (id: string, text: string, requestedTicketId?: string, conversationId = 'meeting') => {
+      const message = mcpTrigger({ id, text, from: 'alice', bot: false, at: '2026-09-23T00:00:00Z', sequence: 0, conversationId,
+        ...(requestedTicketId !== undefined && { requestedTicketId }) })
+      expect(h.engine.receive(message)).toBe('stored')
+      h.pump()
+      return message
+    }
+    const accept = (id: string, title: string, conversationId?: string) => {
+      send(id, title, undefined, conversationId)
+      const decision = h.decide(h.requests.at(-1)!, { kind: 'accept', title, scope: title, reason: 'requested', acknowledgement: 'Received' })
+      h.settle()
+      expect(h.outbox.at(-1)).toMatchObject({ kind: 'acknowledgement', ticketId: decision.ticketId, triggerId: id })
+      return decision.ticketId!
+    }
+    const archive = accept('archive', 'Archive meeting transcript')
+    h.engine.report(archive, { state: 'ready', summary: 'Archived' })
+    const foreign = accept('foreign', 'Different conversation', 'elsewhere')
+    const review = accept('review', 'Review meeting cases')
+    const candidateCount = h.requests.length
+    const direct = send('direct', 'What is the status of the case-review Issue?', review)
+    expect(h.repo.triggers.disposition(direct.id)?.fanout).toEqual([review])
+    expect(h.repo.triggers.get(direct.id)?.routing).toEqual({ mode: 'explicit' })
+    expect(h.requests).toHaveLength(candidateCount)
+    expect(h.engine.receive(direct)).toBe('duplicate')
+    expect(h.repo.tickets.get(review)?.inputs.filter(input => input.kind === 'trigger' && input.triggerId === direct.id)).toHaveLength(1)
+
+    for (const [id, target] of [['untargeted', undefined], ['unknown', 'missing-ticket'], ['foreign-target', foreign]] as const) {
+      send(id, 'What is the status of the case-review Issue?', target)
+      expect(h.repo.triggers.disposition(id)?.fanout).toEqual([])
+      expect(h.requests.at(-1)?.triggers.map(item => item.id)).toEqual([id])
+      expect(h.requests.at(-1)?.tickets.map(ticket => ticket.id)).toEqual([archive, review])
+      const repliesBefore = h.outbox.length
+      h.engine.attach(review, id)
+      expect(h.repo.triggers.disposition(id)?.fanout).toEqual([review])
+      expect(h.outbox).toHaveLength(repliesBefore)
+      h.engine.reply({ purpose: 'acknowledgement', ticketId: review, triggerId: id, text: 'Checking the Issue' })
+      expect(h.outbox.at(-1)).toMatchObject({ ticketId: review, triggerId: id })
+      h.settle()
+    }
+    send('standalone', 'Are you online?')
+    h.engine.reply({ purpose: 'answer', triggerId: 'standalone', text: 'Yes' })
+    expect(h.outbox.at(-1)).toMatchObject({ triggerId: 'standalone', text: 'Yes' })
+    expect(h.outbox.at(-1)).not.toHaveProperty('ticketId')
+    expect(h.repo.tickets.get(archive)?.ended).toBeDefined()
+    expect(h.repo.tickets.get(archive)?.inputs).toEqual([])
+    expect(h.repo.tickets.get(foreign)?.inputs).toEqual([])
+    expect(h.repo.threads.get('mcp:meeting')?.subscriptions).toEqual([archive, review])
+  })
 })
 describe('eval', () => {
   it('ignores at the gate without an assessor when nothing is admissible', async () => {
@@ -122,7 +174,7 @@ describe('eval', () => {
     expect(ticket).not.toHaveProperty('ended')
     expect(ticket.assignments).toEqual([expect.objectContaining({ state: 'running', startedAt: expect.any(String) })])
     expect(h.repo.threads.get('chat:t1')?.subscriptions).toEqual([ticket.id])
-    expect(h.outbox).toEqual([{ id: key('ack', '1'), channel: trigger('1').channel, text: 'ok', kind: 'acknowledgement', ticketId: ticket.id }])
+    expect(h.outbox).toEqual([{ id: key('ack', '1'), channel: trigger('1').channel, text: 'ok', kind: 'acknowledgement', ticketId: ticket.id, triggerId: '1' }])
     expect(h.executor.start).toHaveBeenCalledOnce()
   })
   it('refuses to decide an eval that a later eval replaced, and decides the later one', async () => {

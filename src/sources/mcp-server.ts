@@ -43,18 +43,26 @@ export async function listenMcp(store: McpStore, options: { host: string; port: 
       }
       if (req.method !== 'POST') { res.writeHead(400).end(); return }
       if (sessions.size >= 100) { res.writeHead(429).end(); return }
-      const server = new McpServer({ name: 'dsh-superagent-channel', version: '1.0.0' }, { capabilities: { resources: { subscribe: true }, experimental: { 'claude/channel': {} } }, instructions: 'Send requests with message_send. Asynchronous replies arrive as notifications/claude/channel on this authenticated connection. meta.conversation_id identifies the conversation; use it as conversationId for follow-ups. Reuse clientMessageId only for retries. Do not automatically acknowledge replies.' })
+    const ticketGuidance = 'Pass a ticketId from a Superagent reply (meta.ticket_id or history ticketId) only when the conversation makes clear that your message follows up that exact ticket. If unsure or starting a new topic, omit ticketId and let the Router decide.'
+    const server = new McpServer({ name: 'dsh-superagent-channel', version: '1.0.0' }, {
+      capabilities: { resources: { subscribe: true }, experimental: { 'claude/channel': {} } },
+      instructions: 'Send requests with message_send. Asynchronous replies arrive as notifications/claude/channel on this authenticated connection. '
+        + 'Use meta.conversation_id as conversationId for follow-ups. ' + ticketGuidance
+        + ' Reuse clientMessageId only for identical retries. Do not automatically acknowledge replies.',
+    })
       const subscriptions = new Set<string>()
       const result = (value: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(value) }] })
       server.registerTool('message_send', { description: 'Send a message to Superagent. Returns durable acceptance, not a completed task. Reuse clientMessageId on retries.', inputSchema: {
         conversationId: z.string().regex(/^[a-f0-9]{64}$/).optional(), clientMessageId: z.string().min(1).max(128), text: z.string().min(1).max(32768),
-      } }, async ({ conversationId, clientMessageId, text }) => {
+        ticketId: z.string().max(128).optional().describe(ticketGuidance),
+      } }, async ({ conversationId, clientMessageId, text, ticketId }) => {
         const id = conversationId ?? store.open(owner, clientMessageId)
         store.authorize(owner, id)
         const recipient = recipients.get(id)
         if (recipient && recipient !== transport) throw new Error('Conversation belongs to another live MCP session')
         const messageId = digest(owner, id, clientMessageId)
-        store.put({ id: messageId, conversationId: id, at: new Date().toISOString(), from: owner, bot: true, text, clientMessageId }, true)
+        store.put({ id: messageId, conversationId: id, at: new Date().toISOString(), from: owner, bot: true, text, clientMessageId,
+          ...(ticketId !== undefined && { requestedTicketId: ticketId }) }, true)
         recipients.set(id, transport)
         // Intake is retried by the source loop if it is temporarily unavailable.
         void options.receive().catch(() => {})
@@ -80,13 +88,17 @@ export async function listenMcp(store: McpStore, options: { host: string; port: 
   await new Promise<void>((resolve, reject) => { http.once('error', reject); http.listen(options.port, options.host, resolve) })
   return {
     address: http.address(),
-    async notify(id: string, message?: { id: string; text: string }) {
+    async notify(id: string, message?: { id: string; text: string; ticketId?: string; inReplyToMessageId?: string }) {
       const uri = resourceUri(id), recipient = recipients.get(id)
       const notifications = [...sessions.values()].filter(s => s.subscriptions.has(uri)).map(s => s.server.server.sendResourceUpdated({ uri }))
       if (message && recipient?.sessionId) {
         const session = sessions.get(recipient.sessionId)
         if (session) notifications.push(session.server.server.notification({ method: 'notifications/claude/channel', params: {
-          content: message.text, meta: { conversation_id: id, message_id: message.id, resource_uri: uri },
+          content: message.text, meta: {
+            conversation_id: id, message_id: message.id, resource_uri: uri,
+            ...(message.ticketId && { ticket_id: message.ticketId }),
+            ...(message.inReplyToMessageId && { in_reply_to_message_id: message.inReplyToMessageId }),
+          },
         } }))
       }
       await Promise.allSettled(notifications)

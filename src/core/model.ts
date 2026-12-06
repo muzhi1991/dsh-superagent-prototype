@@ -30,6 +30,8 @@ export interface Trigger {
   human: boolean
   /** The source supports conversational replies. This flag alone grants no human authority. */
   replyable?: boolean
+  /** Opt out of subscription delivery. Intake checks any requested target and persists only the mode. */
+  routing?: { mode: 'explicit'; ticketId?: string }
   /** Source-declared: the sender addressed the agent, by mentioning it or in a direct message to it. */
   addressed?: 'mention' | 'direct'
   at: string
@@ -328,6 +330,7 @@ export const runningAssignment = (ticket: Ticket): Assignment | undefined => tic
 export function reached(ticket: Ticket, trigger: Trigger, thread: (key: string) => Thread | undefined, context = true): boolean {
   if (ticket.origin.triggerId === trigger.id) return true
   const input = ticket.inputs.some(item => item.kind === 'trigger' && item.triggerId === trigger.id)
+  if (trigger.routing?.mode === 'explicit' && !context) return input || ticket.origin.triggerIds.includes(trigger.id)
   return trigger.threads.some(ref => {
     const current = thread(threadKey(ref))
     return current?.subscriptions.includes(ticket.id) === true && (context || !current.context?.includes(ticket.id))

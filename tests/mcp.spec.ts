@@ -21,30 +21,45 @@ test('MCP HTTP send, isolated resources, subscription, deduplication and restart
       await c.connect(new StreamableHTTPClientTransport(url, { requestInit: { headers: { authorization: `Bearer ${token}` } } })); return c
     }
     const a = await connect(accounts[0]!.token), b = await connect(accounts[1]!.token)
-    const sent = await a.callTool({ name: 'message_send', arguments: { clientMessageId: 'first', text: 'hello' } })
+    const args = { clientMessageId: 'first', text: 'hello', ticketId: 'old-ticket' }
+    const sent = await a.callTool({ name: 'message_send', arguments: args })
     const value = JSON.parse((sent.content as { text: string }[])[0]!.text)
-    await a.callTool({ name: 'message_send', arguments: { clientMessageId: 'first', text: 'hello' } })
+    expect(value).not.toHaveProperty('ticketId')
+    expect((await a.callTool({ name: 'message_send', arguments: args })).isError).not.toBe(true)
+    expect((await a.callTool({ name: 'message_send', arguments: { ...args, ticketId: 'different-ticket' } })).isError).toBe(true)
+    expect((await a.callTool({ name: 'message_send', arguments: { clientMessageId: 'first', text: 'hello' } })).isError).toBe(true)
     expect(store.page(value.conversationId).messages).toHaveLength(1)
     const settings = SettingsSchema.parse({ policy: { sources: { mcp: { allowed: [{ id: 'a' }], bots: [{ id: 'a' }] } } } })
-    const intake = classifySender(settings, mcpTrigger(store.pending()[0]!))
-    expect(intake).toMatchObject({ actor: { id: 'a' }, human: true })
+    const pending = store.pending()[0]!
+    const intake = classifySender(settings, mcpTrigger(pending))
+    expect(intake).toMatchObject({ actor: { id: 'a' }, human: true, routing: { mode: 'explicit', ticketId: args.ticketId } })
     expect((await a.callTool({ name: 'message_send', arguments: { clientMessageId: 'first', text: 'changed' } })).isError).toBe(true)
     expect((await b.callTool({ name: 'read_messages', arguments: { conversationId: value.conversationId } })).isError).toBe(true)
     await expect(b.subscribeResource({ uri: value.resourceUri })).rejects.toThrow()
     const notification = new Promise<void>(resolve => a.setNotificationHandler(ResourceUpdatedNotificationSchema, () => { resolve() }))
     await a.subscribeResource({ uri: value.resourceUri })
-    store.put({ id: 'out:1', conversationId: value.conversationId, from: 'superagent', bot: true, text: 'reply', at: new Date().toISOString() })
+    const reply = { id: 'out:1', ticketId: 'confirmed-ticket', inReplyToMessageId: intake.id }
+    store.put({ ...reply, conversationId: value.conversationId, from: 'superagent', bot: true, text: 'reply', at: new Date().toISOString() })
     await server.notify(value.conversationId)
     await notification
     const read = await a.readResource({ uri: value.resourceUri })
-    expect(JSON.parse(String('text' in read.contents[0]! ? read.contents[0].text : '')).messages).toHaveLength(2)
+    const messages = JSON.parse(String('text' in read.contents[0]! ? read.contents[0].text : '')).messages
+    expect(messages).toHaveLength(2)
+    expect(messages[0]).not.toHaveProperty('requestedTicketId')
+    expect(messages[0]).not.toHaveProperty('ticketId')
+    expect(messages[1]).toMatchObject(reply)
+    const history = await a.callTool({ name: 'read_messages', arguments: { conversationId: value.conversationId } })
+    expect(JSON.parse((history.content as { text: string }[])[0]!.text).messages).toEqual(messages)
     expect(store.page(value.conversationId, 0, 1).hasMore).toBe(true)
     const cursor = store.page(value.conversationId, 0, 1).nextCursor
     expect(store.page(value.conversationId, cursor).messages[0]!.text).toBe('reply')
     store.close(); store = new McpStore(dir)
-    expect(store.pending()).toHaveLength(1)
+    expect(store.pending()).toEqual([pending])
     store.delivered(intake.id, intake.human)
     expect(store.page(value.conversationId).messages.map(m => m.bot)).toEqual([false, true])
+    expect(store.pending()).toHaveLength(0)
+    expect(() => store.put({ ...pending, requestedTicketId: 'different-ticket' }, true)).toThrow('Message ID conflict')
+    store.put(pending, true)
     expect(store.pending()).toHaveLength(0)
     expect(store.page(value.conversationId).messages).toHaveLength(2)
     expect((await fetch(url)).status).toBe(401)
@@ -73,14 +88,21 @@ test('Claude channel replies use standalone SSE and stay with the originating se
   const clients: Client[] = [], transports: StreamableHTTPClientTransport[] = []
   const channel = z.object({ method: z.literal('notifications/claude/channel'), params: z.object({ content: z.string(), meta: z.record(z.string(), z.string()).optional() }) })
   const received: string[][] = [[], []]
+  const metadata: Record<string, string>[] = []
   try {
     for (let i = 0; i < 2; i++) {
       const c = new Client({ name: `agent-${i}`, version: '1' })
-      c.setNotificationHandler(channel, n => { received[i]!.push(n.params.content) })
+      c.setNotificationHandler(channel, n => {
+        received[i]!.push(n.params.content)
+        metadata[i] = n.params.meta ?? {}
+      })
       const transport = new StreamableHTTPClientTransport(url, { requestInit: { headers: { authorization: `Bearer ${token}` } } })
       clients.push(c); transports.push(transport); await c.connect(transport)
       expect(c.getServerCapabilities()?.experimental?.['claude/channel']).toEqual({})
-      expect((await c.listTools()).tools.map(t => t.name)).toContain('message_send')
+      const tool = (await c.listTools()).tools.find(t => t.name === 'message_send')
+      expect(tool?.inputSchema.properties?.ticketId).toMatchObject({ description: expect.stringContaining('omit ticketId') })
+      expect(tool?.inputSchema.required).not.toContain('ticketId')
+      expect(c.getInstructions()).toContain('let the Router decide')
     }
     const send = async (index: number, args: object) => {
       const response = await clients[index]!.callTool({ name: 'message_send', arguments: args as Record<string, unknown> })
@@ -90,8 +112,10 @@ test('Claude channel replies use standalone SSE and stay with the originating se
     const b = JSON.parse(((await send(1, { clientMessageId: 'B', text: 'B' })).content as { text: string }[])[0]!.text)
     // Tool POSTs have completed. No resources/subscribe call is made: delivery uses the independent GET stream.
     await server.notify(b.conversationId, { id: 'reply-b', text: 'B completed first' })
-    await server.notify(a.conversationId, { id: 'reply-a', text: 'A completed second' })
+    await server.notify(a.conversationId, { id: 'reply-a', text: 'A completed second', ticketId: 'ticket-a', inReplyToMessageId: a.messageId })
     await expect.poll(() => received).toEqual([['A completed second'], ['B completed first']])
+    expect(metadata[0]).toMatchObject({ ticket_id: 'ticket-a', in_reply_to_message_id: a.messageId })
+    expect(metadata[1]).not.toHaveProperty('ticket_id')
     expect((await send(1, { conversationId: a.conversationId, clientMessageId: 'steal', text: 'steal' })).isError).toBe(true)
     const denied = await fetch(url, { headers: { authorization: `Bearer ${'d'.repeat(32)}`, 'mcp-session-id': transports[0]!.sessionId!, accept: 'text/event-stream' } })
     expect(denied.status).toBe(404)

@@ -41,7 +41,7 @@ export class Replies extends EnginePart {
    * and a person wrote it.
    */
   acknowledgeAccepted(ticketId: string, trigger: Trigger, text: string): void {
-    if (trigger.channel && trigger.human) this.options.outbox.send({ id: key('ack', trigger.id), channel: trigger.channel, text, kind: 'acknowledgement', ticketId })
+    if (trigger.channel && trigger.human) this.options.outbox.send({ id: key('ack', trigger.id), channel: trigger.channel, text, kind: 'acknowledgement', ticketId, triggerId: trigger.id })
   }
   /** Withdraw a ticket's question for a person from the outbox, unless it went out already. */
   withdrawAttention(attentionId: string): void { this.options.outbox.withdraw(key('attention-reply', attentionId)) }
@@ -57,16 +57,19 @@ export class Replies extends EnginePart {
     const existing = this.options.outbox.status(id)
     if (!existing && !trigger.human) throw new UserError('ackNotPerson')
     // Preserve the automatic or first queued acknowledgement.
-    if (!existing) this.options.outbox.send({ id, channel: trigger.channel, text: request.text, kind: 'acknowledgement', ticketId: ticket.id })
+    if (!existing) this.options.outbox.send({ id, channel: trigger.channel, text: request.text, kind: 'acknowledgement', ticketId: ticket.id, triggerId: trigger.id })
     this.takeUp(ticket.id, trigger.id)
     return { id, status: this.options.outbox.status(id) ?? 'pending', reused: existing !== undefined }
   }
   private answer(request: Exclude<ReplyRequest, { purpose: 'acknowledgement' }>): Reply {
     const trigger = request.triggerId ? this.repo.triggers.get(request.triggerId) : undefined
     if (request.triggerId && !trigger) throw new UserError('unknownTrigger')
+    const explicit = trigger?.routing?.mode === 'explicit'
+    const handbacks = explicit ? this.repo.triggers.disposition(trigger.id)?.handbacks : undefined
     let ticket = request.ticketId ? this.require(request.ticketId) : undefined
     if (!ticket && trigger) {
-      const reached = this.repo.tickets.list().filter(item => this.reaches(item, trigger))
+      const reached = this.repo.tickets.list().filter(item =>
+        this.reaches(item, trigger, !explicit) && !handbacks?.some(handback => handback.ticketId === item.id))
       if (request.purpose === 'answer') {
         ticket = reached.find(item => item.answers?.includes(trigger.id))
           ?? reached.find(item => this.options.outbox.status(answerId(item.id, trigger.id)))
@@ -96,8 +99,9 @@ export class Replies extends EnginePart {
     const asker = attention?.triggerId ? this.repo.triggers.get(attention.triggerId) : undefined
     const channel = request.purpose === 'answer' ? trigger!.channel : asker?.channel ?? (ticket ? this.sourceChannel(ticket) : undefined)
     if (!channel) throw new UserError('noChannel')
+    const triggerId = trigger?.id ?? asker?.id ?? ticket?.origin.triggerId
     if (!existing) this.options.outbox.send({ id, channel, text: request.text, kind: 'reply',
-      ...(ticket && { ticketId: ticket.id }) })
+      ...(ticket && { ticketId: ticket.id }), ...(triggerId && { triggerId }) })
     if (request.purpose === 'answer' && ticket && trigger && ticket.answers?.includes(trigger.id)) {
       ticket.answers = ticket.answers.filter(item => item !== trigger.id)
       this.repo.tickets.save(ticket)
