@@ -31,6 +31,23 @@ describe('Forgejo boundaries', () => {
       expect(await pullChecks(commands, 'abc')).toEqual({ head: 'abc', checks: [], statuses: [] })
     } finally { await rm(dir, { recursive: true, force: true }) }
   })
+  it.each([50, 52])('reads all %i single-issue comments in one request, including for an incremental poll', async count => {
+    const dir = await mkdtemp(join(tmpdir(), 'forge-comments-')), file = join(dir, 'credentials.json')
+    try {
+      await writeFile(file, JSON.stringify({ url: 'https://forge.example', login: 'bot', token: 'x'.repeat(40) }), { mode: 0o600 })
+      const comments = Array.from({ length: count }, (_, id) => ({ id }))
+      const fetch = vi.fn(async () => Response.json(comments))
+      vi.stubGlobal('fetch', fetch)
+      const deployment = { repository: 'a/b', forgejo: { credentialsFile: file } } as Deployment
+      const since = '2026-12-06T00:00:00Z'
+      expect(await forgejoRequest(deployment, 'issues/255/comments', ['--paginate'])).toEqual(comments)
+      expect(await forgejoRequest(deployment, `issues/255/comments?since=${since}`, ['--paginate', '--slurp'])).toEqual([comments])
+      expect(fetch.mock.calls).toEqual([
+        ['https://forge.example/api/v1/repos/a/b/issues/255/comments', expect.anything()],
+        [`https://forge.example/api/v1/repos/a/b/issues/255/comments?since=${since}`, expect.anything()],
+      ])
+    } finally { await rm(dir, { recursive: true, force: true }) }
+  })
   it('translates pagination, stays repository scoped, and refuses unsafe credential permissions', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'forge-test-')), file = join(dir,'credentials.json')
     try {

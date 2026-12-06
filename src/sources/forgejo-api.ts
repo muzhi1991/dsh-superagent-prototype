@@ -64,17 +64,19 @@ export async function forgejoRequest(deployment: Deployment, path: string, flags
     else if (!['--paginate', '--slurp'].includes(flag)) throw new Error(`Unsupported Forgejo option: ${flag}`)
   }
   const pages: unknown[] = []; const paginate = flags.includes('--paginate')
-  if (paginate) uri.searchParams.set('limit', '50')
+  // Forgejo returns the complete comment list for one issue. Only the repository-wide comment list takes page/limit.
+  const paged = paginate && !/^\/issues\/\d+\/comments$/.test(uri.pathname)
+  if (paged) uri.searchParams.set('limit', '50')
   let page = Number(uri.searchParams.get('page') ?? 1)
   for (;;) {
-    if (paginate) uri.searchParams.set('page', String(page))
+    if (paged) uri.searchParams.set('page', String(page))
     const endpoint = `repos/${deployment.repository}${uri.pathname === '/' ? '' : uri.pathname}${uri.search}`
     const result = await forgejoFetch(forge.credentialsFile, endpoint, method, Object.keys(body).length ? body : undefined, signal)
     if (raw) { const file = z.object({ content: z.string(), encoding: z.literal('base64') }).parse(result); return Buffer.from(file.content, 'base64').toString('utf8') }
     if (!paginate) return normalize(result)
     if (!Array.isArray(result)) throw new Error('Forgejo pagination expected an array')
     pages.push(result.map(normalize))
-    if (result.length < 50) return flags.includes('--slurp') ? pages : pages.flat()
+    if (!paged || result.length < 50) return flags.includes('--slurp') ? pages : pages.flat()
     if (++page > 1000) throw new Error('Forgejo pagination exceeded limit; cursor was not advanced')
   }
 }
