@@ -63,7 +63,7 @@ export class AgentDelivery {
     return (await this.history(agent)).ids.has(id) || [...agent.inbox.nextTurn, ...agent.inbox.nextStep].some(message => deliveryId(message) === id)
   }
   /** Delivers once to the selected inbox, or injects into history without waking the agent, and flushes Session persistence before acknowledging the producer. */
-  async send(agent: Agent, requestId: string, text: string, mode: 'queue' | 'steer' | { inject: string }, signal: AbortSignal, authorize?: () => void,
+  async send(agent: Agent, requestId: string, text: string, mode: 'queue' | 'steer' | 'restore-steer' | { inject: string }, signal: AbortSignal, authorize?: () => void,
     accepted?: () => void): Promise<void> {
     signal.throwIfAborted()
     const seen = await this.history(agent)
@@ -72,12 +72,15 @@ export class AgentDelivery {
     authorize?.()
     const id = messageId(requestId)
     const pending = [...agent.inbox.nextTurn, ...agent.inbox.nextStep].some(message => deliveryId(message) === id)
-    if (!seen.ids.has(id) && !pending) {
+    // A restored idle inbox does not drive a turn. Move only this unread message back
+    // through steer, preserving its id. A read message must never be woken again.
+    if (!seen.ids.has(id) && (!pending || (mode === 'restore-steer' && agent.status === 'idle'))) {
+      if (pending) agent.inbox.remove(id)
       const source = typeof mode === 'object' ? { kind: 'dsh-superagent' as const, form: 'notice' as const, summary: mode.inject }
         : { kind: 'dsh-superagent' as const, form: 'relay' as const }
       const message = freezeMessage({ id, role: 'user' as const, content: [{ type: 'text' as const, text }], source })
       if (typeof mode === 'object') { agent.inject(message); seen.ids.add(id) }
-      else if (mode === 'steer') agent.steer(message)
+      else if (mode === 'steer' || mode === 'restore-steer') agent.steer(message)
       else agent.followup(message)
     }
     accepted?.()

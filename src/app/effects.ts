@@ -18,7 +18,7 @@ export interface EffectPayloads {
   /** Steer a report or a candidate into the main Session; the key is the request ID. */
   relay: { text: string; answerId?: string }
   /** Check the consumed router turn for a worker answer missing an Outbox receipt. */
-  answerCheck: Record<string, never>
+  answerCheck: { restore?: true }
   /** Inject a notice into the main Session without waking it; the key names what it reports, such as `prompts`. */
   notice: { value: Record<string, unknown>; summary: string }
   /** Send a message for a Channel through its Source; the key is the message ID, whose receipt the Outbox keeps. */

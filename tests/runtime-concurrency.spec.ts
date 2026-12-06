@@ -1,6 +1,7 @@
 /** Concurrent runtime behavior across overlapping triggers, deliveries, and worker launches. */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { latestAssignment, waitsForPerson, type Ticket, type Trigger } from '../src/core/index.ts'
+import { KV } from '../src/kv.ts'
 import { Later } from '../src/app/effects.ts'
 import { reportRelay } from '../src/app/notices.ts'
 import { WorkerSlots, inputMessage, mandateInstructions, ticketExecution, transient, triggerMessage } from '../src/executor/dsh.ts'
@@ -82,6 +83,50 @@ it.each([false, true])('recovers an ended ticket’s unanswered follow-up after 
     expect(reminders()).toHaveLength(1)
     expect(h.runtime.store.db.prepare("SELECT COUNT(*) AS n FROM outbox WHERE value ->> '$.ticketId' = ? AND value ->> '$.kind' = 'reply'").get(one.ticket.id)?.n).toBe(1)
     expect((await h.api('GET', 'overview')).body.problems).not.toContainEqual(expect.objectContaining({ kind: 'answer-missed' }))
+  } finally { vi.useRealTimers() }
+})
+
+it.each(['discarded', 'parked', 'rewound'] as const)('reconciles a %s answer relay against the restored router log', async scenario => {
+  const one = await h.acceptedTicket(feishu('1', '@bot 检查登记册'))
+  const master = h.runtime.masterId
+  await h.runTool(one.sessionId, 'orchestrator_report', { state: 'ready', summary: '已核对。', reply_to_trigger_id: one.trigger.id })
+  await h.runtime.idle()
+  const message = h.agents.get(master)!.steer.mock.calls.map(([msg]) => msg)
+    .find(msg => msg.content.some(block => block.type === 'text' && block.text.includes('"answer_to"')))!
+  const [name] = h.runtime.store.keys(KV.answerHandoff)
+  const handoff = h.runtime.store.get(name!)!
+  if (scenario === 'discarded') h.runtime.store.set(name!, { ...handoff, relayText: undefined }) // pre-upgrade record
+  // Only two events survived in the restored log; the old live cursor was farther ahead.
+  if (scenario === 'rewound') h.runtime.store.set(name!, { ...handoff, offset: 28 })
+  const directory = h.directory
+  await h.runtime.settings.pause(true, 'panel')
+  await h.stop(true)
+  h = await startRuntime(undefined, directory)
+  const agent = h.agents.get(master)!
+  const history = scenario === 'rewound' ? [{ type: 'user/message', data: message }, { type: 'turn/end', data: {} }] : []
+  if (scenario === 'parked') agent.inbox.nextStep.push(message)
+  vi.mocked(h.ctx.sessionPersistence.open).mockResolvedValue({
+    read: async (offset: number, limit: number) => ({ events: history.slice(offset, offset + limit) }),
+    [Symbol.asyncDispose]: async () => {},
+  } as never)
+  vi.useFakeTimers({ toFake: ['Date'] })
+  try {
+    vi.setSystemTime(Date.now() + 6000)
+    await h.runtime.settings.pause(false, 'panel')
+    await h.runtime.idle()
+    const replayed = agent.steer.mock.calls.filter(([msg]) => msg.id === message.id)
+    const reminders = h.relays(master).filter(card => card.kind === 'answer_reminder')
+    if (scenario === 'rewound') {
+      expect(replayed).toHaveLength(0)
+      expect(reminders).toHaveLength(1)
+    } else {
+      expect(replayed).toHaveLength(1)
+      expect(agent.inbox.nextStep.filter(msg => msg.id === message.id)).toHaveLength(1)
+      expect(agent.status).toBe('running')
+      expect(reminders).toHaveLength(0)
+    }
+    await h.runTool(master, 'orchestrator_reply', { ticket_id: one.ticket.id, trigger_id: one.trigger.id, purpose: 'answer', text: '已核对。' })
+    expect(h.runtime.store.get(name!)).toBeUndefined()
   } finally { vi.useRealTimers() }
 })
 

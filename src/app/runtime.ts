@@ -240,6 +240,7 @@ export class Runtime extends Service implements SourceHost {
     await this.workspaces.reconcile()
     if (this.closing()) return
     this.workspaces.startScheduler()
+    this.sessions.resumeAnswers()
     this.executor.resume()
     this.passes.start()
     this.effects.start()
