@@ -19,6 +19,7 @@ export function family<V, A extends unknown[] = [string]>(prefix: string, format
 }
 
 export const KV = {
+  answerHandoff: family<{ ticketId: string; triggerId: string; summary: string; relayId: string; offset: number; consumed: boolean; stage: 'reported' | 'reminded' | 'missed' }>('answer-handoff:'),
   forgejo: { since: record<string>('forgejo-since'), ci: family<{ fingerprint: string; revision: number }>('forgejo-ci:') },
   wecom: { sent: family<boolean>('wecom-sent:') },
   /** Store: current database schema version. */

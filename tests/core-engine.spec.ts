@@ -1290,7 +1290,7 @@ describe('gaps', () => {
     h.tick(1); h.engine.receive(trigger('2')); h.settle()
     h.engine.report(ticketId, { state: 'progress', summary: 'It reads the config.', answers: '2' })
     expect(h.engine.reply({ purpose: 'answer', triggerId: '2', text: 'It reads the config.' })).toMatchObject({ reused: false })
-    expect(() => h.engine.reply({ purpose: 'answer', triggerId: '2', text: 'Something else.' })).toThrow(new UserError('noAnswer'))
+    expect(h.engine.reply({ purpose: 'answer', triggerId: '2', text: 'Something else.' })).toMatchObject({ reused: true })
     expect(() => h.engine.reply({ purpose: 'result', ticketId, text: 'Done' })).toThrow(new UserError('notReady'))
     h.engine.report(ticketId, { state: 'ready', summary: 'Done' })
     const sent = h.outbox.length

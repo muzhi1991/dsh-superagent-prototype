@@ -1,5 +1,5 @@
 /** The Engine's messages to Channels, each by the rule that allows it. */
-import { key } from './ids.ts'
+import { answerId, key } from './ids.ts'
 import { UserError } from './errors.ts'
 import { latestAssignment, liveTicket, ticketOutcome } from './model.ts'
 import type { ChannelRef, Ticket, Trigger } from './model.ts'
@@ -64,8 +64,15 @@ export class Replies extends EnginePart {
   private answer(request: Exclude<ReplyRequest, { purpose: 'acknowledgement' }>): Reply {
     const trigger = request.triggerId ? this.repo.triggers.get(request.triggerId) : undefined
     if (request.triggerId && !trigger) throw new UserError('unknownTrigger')
-    const ticket = request.ticketId ? this.require(request.ticketId)
-      : trigger ? this.repo.tickets.list().find(item => this.reaches(item, trigger)) : undefined
+    let ticket = request.ticketId ? this.require(request.ticketId) : undefined
+    if (!ticket && trigger) {
+      const reached = this.repo.tickets.list().filter(item => this.reaches(item, trigger))
+      if (request.purpose === 'answer') {
+        ticket = reached.find(item => item.answers?.includes(trigger.id))
+          ?? reached.find(item => this.options.outbox.status(answerId(item.id, trigger.id)))
+      }
+      ticket ??= reached[0]
+    }
     if (request.purpose === 'result') {
       const outcome = ticket && ticketOutcome(ticket)
       const reported = !!ticket && liveTicket(ticket) && latestAssignment(ticket)?.report?.state === 'ready'
@@ -76,14 +83,21 @@ export class Replies extends EnginePart {
     // Attention replies must match the ticket's currently open question text.
     if (request.purpose === 'attention' && (!attention || attention.question !== request.question)) throw new UserError('notAttention')
     if (request.purpose === 'answer' && !(trigger?.human || trigger?.replyable)) throw new UserError('notQuestion')
-    const id = attention ? key('attention-reply', attention.id) : key('reply', trigger?.id ?? ticket?.id ?? '', request.text)
+    const legacyId = key('reply', trigger?.id ?? ticket?.id ?? '', request.text)
+    let id = attention ? key('attention-reply', attention.id) : legacyId
+    if (request.purpose === 'answer' && ticket && trigger) {
+      const stable = answerId(ticket.id, trigger.id)
+      // A retry of an answer queued by an older host can still find its text-based receipt.
+      if (ticket.answers?.includes(trigger.id) || this.options.outbox.status(stable) || !this.options.outbox.status(legacyId)) id = stable
+    }
     const existing = this.options.outbox.status(id)
     const ready = !ticket || !trigger || ticket.answers?.includes(trigger.id)
     if (request.purpose === 'answer' && !ready && !existing) throw new UserError('noAnswer')
     const asker = attention?.triggerId ? this.repo.triggers.get(attention.triggerId) : undefined
     const channel = request.purpose === 'answer' ? trigger!.channel : asker?.channel ?? (ticket ? this.sourceChannel(ticket) : undefined)
     if (!channel) throw new UserError('noChannel')
-    this.options.outbox.send({ id, channel, text: request.text, kind: 'reply', ...ticket ? { ticketId: ticket.id } : {} })
+    if (!existing) this.options.outbox.send({ id, channel, text: request.text, kind: 'reply',
+      ...(ticket && { ticketId: ticket.id }) })
     if (request.purpose === 'answer' && ticket && trigger && ticket.answers?.includes(trigger.id)) {
       ticket.answers = ticket.answers.filter(item => item !== trigger.id)
       this.repo.tickets.save(ticket)

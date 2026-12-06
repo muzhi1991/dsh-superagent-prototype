@@ -270,6 +270,7 @@ export class Store implements Repositories {
      */
     add: (message: OutboundMessage): boolean => {
       const receipt: Receipt = { ...message, status: 'pending' }
+      if (message.kind === 'reply') this.delete(KV.answerHandoff(message.id))
       return Number(this.db.prepare('INSERT OR IGNORE INTO outbox (id, value) VALUES (?, ?)').run(message.id, JSON.stringify(receipt)).changes) > 0
     },
     /**

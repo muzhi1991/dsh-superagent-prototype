@@ -6,11 +6,11 @@ import { scopeParentOf } from '@deepseek-ai/dsh-scope'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { dirname } from 'node:path'
 import { z } from 'zod'
-import { key, liveTicket, type Ticket } from '../core/index.ts'
+import { answerId, key, liveTicket, type Ticket } from '../core/index.ts'
 import { mandateInstructions, ticketOfSession } from '../executor/dsh.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { AgentDelivery, messageId } from './delivery.ts'
-import type { Effects } from './effects.ts'
+import { Later, type Effects } from './effects.ts'
 import type { Variable } from './execution-environment.ts'
 import { RetryHealth } from './retry-health.ts'
 import { initializeRoleModel } from './role-models.ts'
@@ -28,7 +28,7 @@ const PASEO_READ_TOOLS = ['list_profiles', 'list_hosts', 'get_agent_status', 'ge
 export interface SessionsHost {
   /** DSH Cordis context: sessions, agents, persistence, and their events. */
   readonly context: Context
-  readonly store: Pick<Store, 'tickets' | 'settings' | 'get' | 'set' | 'keys'>
+  readonly store: Pick<Store, 'tickets' | 'settings' | 'get' | 'set' | 'keys' | 'atomic' | 'replyStatus'>
   readonly prompts: Pick<Prompts, 'current' | 'version' | 'compose' | 'skills'>
   readonly effects: Pick<Effects, 'enqueue' | 'handle' | 'idle' | 'pending'>
   /** The `models` health entry, which reports managed sessions waiting on a model-budget retry. */
@@ -105,7 +105,12 @@ export class Sessions {
     this.ctx = host.context
     this.agentDelivery = new AgentDelivery(host.context)
     // Deliver relays and notices to the main Session in the order they were queued.
-    host.effects.handle('relay', ({ text }, requestId) => this.prompt(host.masterId, requestId, text, 'steer'), { ordered: true })
+    host.effects.handle('relay', async ({ text, answerId }, requestId) => {
+      if (answerId && !host.store.get(KV.answerHandoff(answerId))) return
+      await this.prompt(host.masterId, requestId, text, 'steer')
+    }, { ordered: true })
+    host.effects.handle('answerCheck', async (_payload, id) => this.checkAnswer(id),
+      { limit: () => host.store.settings().paused ? 0 : 1, retry: [5000, 60000] })
     host.effects.handle('notice', ({ value, summary }, name) => this.inject(name, value, summary), { ordered: true })
   }
   /** Subscribes to host agent and session events so newly created sessions are decorated and model-budget retries are reflected in health. Call once at startup. */
@@ -173,6 +178,60 @@ export class Sessions {
   promptedId(requestId: string): MessageId { return messageId(key(requestId)) }
   /** Enqueues a steering relay to the main Session; relays are durable and retried by `Effects` until delivered, at most once per `requestId`. */
   relay(requestId: string, text: string): void { this.host.effects.enqueue('relay', requestId, { text }) }
+  /** Called inside the worker report transaction. Older reports are never retrospectively enrolled. */
+  answerReport(ticketId: string, triggerId: string, summary: string, relay: { id: string; text: string }): void {
+    const { store, effects } = this.host
+    const id = answerId(ticketId, triggerId), name = KV.answerHandoff(id)
+    if (store.replyStatus(id) || store.get(name)) return
+    const offset = this.ctx.agents.get(this.host.masterId as SessionId)?.session.seq ?? 0
+    store.set(name, { ticketId, triggerId, summary, relayId: relay.id, offset, consumed: false, stage: 'reported' })
+    effects.enqueue('relay', relay.id, { text: relay.text, answerId: id })
+    effects.enqueue('answerCheck', id, {})
+  }
+  private async checkAnswer(id: string): Promise<void> {
+    const { store, masterId, effects } = this.host
+    const name = KV.answerHandoff(id), handoff = store.get(name)
+    if (!handoff || handoff.stage === 'missed') return
+    const agent = this.ctx.agents.get(masterId as SessionId)
+    const message = this.promptedId(handoff.relayId)
+    // A steer may sit in the inbox through an unrelated turn. Only a turn ending after
+    // the actual user/message counts, including when restoring the master's session.
+    let { offset, consumed } = handoff
+    if (agent?.session.seq === offset) throw new Later('Waiting for the router turn')
+    await this.ctx.sessionPersistence.flush()
+    await using history = await this.ctx.sessionPersistence.open(masterId as SessionId, 'read')
+    let ended = false
+    for (;;) {
+      const { events } = await history.read(offset, 256)
+      if (!events.length) break
+      offset += events.length
+      for (const event of events) {
+        if (event.type === 'user/message' && event.data.id === message) consumed = true
+        if (consumed && (event.type === 'turn/end' || event.type === 'turn/start')) { ended = true; break }
+      }
+      if (ended || events.length < 256) break
+    }
+    // A reply can enter the Outbox while history is being read.
+    if (!store.get(name)) return
+    if (this.host.closing()) throw new Later('Host is stopping')
+    if (!ended || store.settings().paused) {
+      if (!ended && offset !== handoff.offset) store.set(name, { ...handoff, offset, consumed })
+      throw new Later('Waiting for the router to finish the answer turn')
+    }
+    store.atomic(() => {
+      if (handoff.stage === 'reminded') {
+        store.set(name, { ...handoff, stage: 'missed' })
+        return
+      }
+      const relayId = `answer-reminder:${id}`
+      const text = JSON.stringify({ kind: 'answer_reminder', ticket_id: handoff.ticketId,
+        answer_to: handoff.triggerId, summary: handoff.summary.slice(0, 600), read: `ticket/${handoff.ticketId}/answer/${id}`,
+        next_action: 'Call orchestrator_reply with purpose=answer, this ticket_id and trigger_id=answer_to.' })
+      effects.enqueue('relay', relayId, { text, answerId: id })
+      store.set(name, { ...handoff, relayId, offset, consumed: false, stage: 'reminded' })
+      effects.enqueue('answerCheck', id, {})
+    })
+  }
   /** Enqueues a durable background notice for injection into the main Session; a new notice with the same `name` replaces a still-waiting notice of that `name`. */
   notify(name: string, value: Record<string, unknown>, summary: string): void { this.host.effects.enqueue('notice', name, { value, summary }) }
   /** Waits for currently runnable `notice` effects to settle and returns `'injected'` if notice `name` has reached the main Session or `'pending'` if it is still queued. */

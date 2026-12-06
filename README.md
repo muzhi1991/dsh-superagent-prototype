@@ -10,7 +10,7 @@ It is also a way of working with an agent: **take as little human attention as p
 
 ## Fork integrations
 
-This fork adds optional Forgejo and WeCom Sources and supports delegating implementation from the existing DSH Worker to the official Codex subagent provider. See [Forgejo, WeCom and Codex setup](docs/009-forgejo-wecom-codex.md).
+This fork adds optional Forgejo and WeCom Sources and supports delegating implementation from the existing DSH Worker to the official Codex subagent provider. See [Forgejo, WeCom and Codex setup](docs/009-forgejo-wecom-codex.md) for installation and [Paseo delegation](docs/paseo-delegation.md) for the persistent worker setup.
 
 ## Setup
 

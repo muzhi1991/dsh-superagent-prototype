@@ -5,3 +5,4 @@ Repeating the same question reuses its request; a different question replaces it
 Clear a resolved question explicitly rather than treating later progress as its resolution.
 Keep full evidence in summary and let the orchestrator send the short question.
 Unspecified visual preferences are not permission to redesign; report such scope failures internally, without unsolicited clarification.
+Use reply_to_trigger_id only when handing an answer to the orchestrator for delivery, and end that turn with an empty final to preserve the answer. Hand ordinary ticket follow-up answers to the orchestrator. Handle PR review discussion in its review thread; omit reply_to_trigger_id for an answer already posted there.

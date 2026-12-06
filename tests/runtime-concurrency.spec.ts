@@ -28,6 +28,63 @@ const idle = (sessionId: string) => {
   h.ctx.emit('agent/status', { agent, status: 'idle' } as never)
 }
 
+it.each([false, true])('recovers an ended ticket’s unanswered follow-up after restart (misses the reminder: %s)', async missesReminder => {
+  const one = await h.acceptedTicket(feishu('1', '@bot 更新手册'))
+  const question = feishu('2', '是否也更新登记册？', { mentions: [], root_id: 'om_1' })
+  h.runtime.receive(question)
+  await h.runtime.idle()
+  await h.runTool(one.sessionId, 'orchestrator_ack', { trigger_id: question.id, text: '正在核对。' })
+  await h.runTool(one.sessionId, 'orchestrator_report', { state: 'ready', summary: '登记册已更新。', reply_to_trigger_id: question.id })
+  await h.runtime.idle()
+  expect(h.runtime.store.tickets.get(one.ticket.id)?.ended).toBeTruthy()
+  const master = h.runtime.masterId
+  const report = h.deliveries.mock.calls.map(([call]) => call).find(call => call.sessionId === master && call.text.includes('"answer_to"'))!
+  const history: { type: string; data: unknown }[] = [{ type: 'turn/end', data: {} }]
+  // Recover from the actual persisted database, including the outstanding report and its check.
+  const directory = h.directory
+  await h.stop(true)
+  h = await startRuntime(undefined, directory)
+  vi.mocked(h.ctx.sessionPersistence.open).mockResolvedValue({
+    read: async (offset: number, limit: number) => ({ events: history.slice(offset, offset + limit) }),
+    [Symbol.asyncDispose]: async () => {},
+  } as never)
+  const tick = async () => {
+    vi.setSystemTime(Date.now() + 6000)
+    await h.runtime.pump()
+    await h.runtime.idle()
+  }
+  const reminders = () => h.deliveries.mock.calls.map(([call]) => call).filter(call => call.text.includes('"answer_reminder"'))
+  vi.useFakeTimers({ toFake: ['Date'] })
+  try {
+    await tick()
+    expect(reminders()).toHaveLength(0)
+    history.push({ type: 'user/message', data: { id: report.id, source: { kind: 'dsh-superagent' } } })
+    await tick()
+    expect(reminders()).toHaveLength(0)
+    history.push({ type: 'turn/end', data: {} })
+    await tick()
+    expect(reminders()).toHaveLength(1)
+    const reminder = reminders()[0]!
+    const card = JSON.parse(reminder.text)
+    expect(card).toMatchObject({ answer_to: question.id, ticket_id: one.ticket.id })
+    expect(JSON.stringify(await h.runTool(master, 'orchestrator_read', { resource: card.read }))).toContain('登记册已更新')
+    history.push({ type: 'user/message', data: { id: reminder.id, source: { kind: 'dsh-superagent' } } })
+    if (missesReminder) {
+      history.push({ type: 'turn/end', data: {} })
+      await tick()
+      expect((await h.api('GET', 'overview')).body.problems).toContainEqual(expect.objectContaining({ kind: 'answer-missed', ticketId: one.ticket.id, triggerId: question.id }))
+    }
+    const answer = { ticket_id: one.ticket.id, trigger_id: question.id, purpose: 'answer' }
+    await h.runTool(master, 'orchestrator_reply', { ...answer, text: '登记册已更新。' })
+    await h.runTool(master, 'orchestrator_reply', { ...answer, text: '已更新登记册。' })
+    history.push({ type: 'turn/end', data: {} })
+    await tick()
+    expect(reminders()).toHaveLength(1)
+    expect(h.runtime.store.db.prepare("SELECT COUNT(*) AS n FROM outbox WHERE value ->> '$.ticketId' = ? AND value ->> '$.kind' = 'reply'").get(one.ticket.id)?.n).toBe(1)
+    expect((await h.api('GET', 'overview')).body.problems).not.toContainEqual(expect.objectContaining({ kind: 'answer-missed' }))
+  } finally { vi.useRealTimers() }
+})
+
 it('evaluates a message that arrives on a thread while an earlier candidate\'s card waits for its link, in the thread\'s next Eval', async () => {
   const gate = deferred()
   // The first candidate's source link lookup is slow; Feishu allows it up to linkTimeoutMs.

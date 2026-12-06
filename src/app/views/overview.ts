@@ -1,7 +1,8 @@
 /** Overview view: active system problems, tickets awaiting human action, executor load, and 24-hour trigger flow. */
-import { reasonText, ticketStage, type Decision, type Thread } from '../../core/index.ts'
+import { reasonText, threadKey, ticketStage, type Decision, type Thread } from '../../core/index.ts'
 import type { Health } from '../../sources/host.ts'
 import type { SetupProblem } from '../../setup.ts'
+import { KV } from '../../kv.ts'
 import { anyoneAllowed } from '../../policy.ts'
 import type { Store } from '../store.ts'
 import { awaitingEval, dayAgo, newestFirst, ownersOf, snapshot, threadSummary, type ViewHost } from './records.ts'
@@ -60,6 +61,13 @@ export function overview(host: ViewHost, health: HealthMap, policyVersionValue: 
       .map(thread => ({ kind: 'eval-overdue' as const, thread: threadSummary(view, thread) })),
     ...unjudged(store, since).map(({ thread, decision }) => ({ kind: 'eval-unavailable' as const, decisionId: decision.id,
       thread: threadSummary(view, thread), reason: decision.reason, triggerId: decision.triggerIds[0] ?? '' })),
+    ...store.keys(KV.answerHandoff).flatMap(name => {
+      const item = store.get(name)
+      if (item?.stage !== 'missed') return []
+      const question = store.triggers.get(item.triggerId)
+      return [{ kind: 'answer-missed' as const, ticketId: item.ticketId, triggerId: item.triggerId,
+        thread: question?.threads[0] && threadKey(question.threads[0]), question: preview(question?.text ?? item.triggerId) }]
+    }),
     ...store.read.failingReplies().map(item => ({ kind: 'outgoing' as const, outgoing: { id: item.id, channel: item.channel,
       text: preview(item.text),
       attempts: item.attempts, error: item.error } })),
