@@ -87,14 +87,16 @@ export async function resolveProfile(config) {
     options: p.options ?? p.featureValues ?? undefined, notes: p.notes }
 }
 
-export function delegationPrompt(binding, branch, task, profile) {
+export function delegationPrompt(binding, branch, task, profile, ownsDelivery = false) {
   const gen = Number(binding.creationGeneration ?? 0)
   return [
     `You are the delegated ${profile?.name ?? 'agent'} for Ticket ${binding.ticketId}, in ${binding.cwd}, branch ${branch || '(detached; research only)'}.`,
     gen > 0 ? `Continuation note: This is successor Paseo agent generation ${gen} continuing on the existing worktree and branch; inspect git status and recent git log before making changes.` : '',
     profile ? `Role definition (from Paseo profile ${profile.name}):\n${profile.notes}` : '',
+    ownsDelivery ? 'Own this ticket from intake through authorized delivery. Follow repository AGENTS.md, the original scope and the deployment publication and review policy supplied in the handoff. Handle queries, implementation, commits, push, local/live tests, remote CI through its terminal result for the actual SHA, review, fixes and PR delivery yourself as applicable. Reuse existing runs for the same SHA. Use the designated account and branch. Leave intake acknowledgements, ticket reports and original-channel result delivery to DSH. Do not merge, enable auto-merge or close the issue.' :
     'Assignment boundaries: Work only on the task below. Follow repository AGENTS.md within these boundaries. Own research, planning, implementation, local tests and self-review; make small local commits with the configured Git identity. Leave push, Issue/PR operations, remote CI dispatch and source-channel replies to the DSH Worker. Explicitly authorized Wiki operations are allowed.',
     profile ? 'You may delegate to the Paseo roles required by your role definition. Read the system paseo skill and current profiles before delegating; use this same host/workspace and pass these task boundaries to every child. Finish or stop your children before reporting a final result.' : 'Do not create additional agents unless explicitly delegated.',
+    ownsDelivery ? 'Return one completed or blocked report with the requested answer, applicable commit SHA, CI results/links, review outcome, PR number/URL and any remaining blocker. Only ask for an owner decision when required. On provider or authentication failure report the actual cause and partial result; do not silently switch models or accounts.' :
     'Report completed or blocked, conclusions/artifact links, commits, checks actually run, limitations and required remote CI parameters. On quota/authentication/provider failure, report the actual cause and partial result; do not silently switch to a backup model or account.',
     `Task and authorization:\n${task}`,
   ].filter(Boolean).join('\n\n')

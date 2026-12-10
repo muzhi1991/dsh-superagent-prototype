@@ -88,14 +88,15 @@ describe('Paseo role selection', () => {
     const configPath = join(f.state, 'paseo.json')
     const config = JSON.parse(await readFile(configPath, 'utf8'))
     delete config.provider; delete config.mode; delete config.thinking
-    await writeFile(configPath, JSON.stringify({ ...config, profile: 'entry', mcpUrl: 'http://localhost/mcp/agents' }))
+    await writeFile(configPath, JSON.stringify({ ...config, ownsDelivery: true, profile: 'entry', mcpUrl: 'http://localhost/mcp/agents' }))
     const first = await f.run('ensure', '--directory', f.cwd, '--prompt-file', f.prompt)
     expect(first.binding.profile).toEqual(profile)
     expect(launch).toHaveBeenCalledOnce()
     const prompt = launch.mock.calls[0]![3] as string
     expect(prompt).toContain(profile.notes)
     expect(prompt).toContain('Read and report; no changes.')
-    expect(prompt).toContain('Leave push, Issue/PR operations')
+    expect(prompt).toContain('remote CI through its terminal result')
+    expect(prompt).toContain('Do not merge')
     expect(prompt).toContain('You may delegate')
     expect(prompt).toContain('do not silently switch')
     expect(launch.mock.calls[0]![0].env).toEqual({ GIT_AUTHOR_NAME: 'bot' })

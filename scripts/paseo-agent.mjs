@@ -256,7 +256,7 @@ export async function command(args) {
     const branch = (await exec('git', ['-C', cwd, 'branch', '--show-current'], { env })).stdout.trim()
     const identity = config.env ?? {}
     const profile = config.profile ? await resolveProfile(config) : undefined
-    const prompt = delegationPrompt(binding, branch, task, profile)
+    const prompt = delegationPrompt(binding, branch, task, profile, config.ownsDelivery === true)
     if (profile) {
       binding.profile = profile
       binding.provider = profile.provider
